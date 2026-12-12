@@ -20,7 +20,7 @@ import java.util.function.Consumer;
  */
 public class Agent {
     private final AgentLoop loop;
-    private final String model;
+    private volatile String model;
     private final String systemPrompt;
     private final int maxSteps;
     private final int maxTokensPerCall;
@@ -101,6 +101,17 @@ public class Agent {
         if (token != null) {
             token.cancel();
         }
+    }
+
+    public String getModel() {
+        return model;
+    }
+
+    public void setModel(String newModel) {
+        if (newModel == null || newModel.isBlank()) {
+            throw new IllegalArgumentException("Model must not be blank");
+        }
+        this.model = newModel.trim();
     }
 
     public boolean isRunning() {

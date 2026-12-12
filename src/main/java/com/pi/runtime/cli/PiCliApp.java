@@ -3,7 +3,10 @@ package com.pi.runtime.cli;
 import com.pi.runtime.compaction.ContextCompactor;
 import com.pi.runtime.core.Agent;
 import com.pi.runtime.llm.LlmClient;
-import com.pi.runtime.llm.OpenAiCompatibleLlmClient;
+import com.pi.runtime.llm.ModelRegistry;
+import com.pi.runtime.llm.ModelSpec;
+import com.pi.runtime.llm.MultiProviderLlmClient;
+import com.pi.runtime.llm.RetryPolicy;
 import com.pi.runtime.model.AgentEvent;
 import com.pi.runtime.model.AgentMessage;
 import com.pi.runtime.model.CancelToken;
@@ -51,26 +54,42 @@ public class PiCliApp {
         }
 
         Map<String, String> dotEnv = loadDotEnv(Path.of(".env"));
-        String apiKey = configValue(dotEnv, "PI_API_KEY", configValue(dotEnv, "OPENAI_API_KEY", ""));
-        String baseUrl = configValue(dotEnv, "PI_BASE_URL", "https://api.openai.com/v1");
-        String model = configValue(dotEnv, "PI_MODEL", "gpt-4o-mini");
-        int contextWindow = Integer.parseInt(configValue(dotEnv, "PI_CONTEXT_WINDOW", "128000"));
+        String provider = configValue(dotEnv, "PI_PROVIDER", "");
+        String baseUrlOverride = configValue(dotEnv, "PI_BASE_URL", "");
+        String modelRef = configValue(dotEnv, "PI_MODEL", "gpt-4o-mini");
+        String contextWindowStr = configValue(dotEnv, "PI_CONTEXT_WINDOW", "");
         Path workspace = Path.of(configValue(dotEnv, "PI_WORKSPACE", System.getProperty("user.dir")));
         Path sessionFile = workspace.resolve(".pi-java/session.jsonl");
 
-        if (apiKey.isBlank()) {
-            System.out.println("[Pi-Java] 未检测到 PI_API_KEY / OPENAI_API_KEY（可配置环境变量或项目根目录 .env）。");
+        ModelRegistry modelRegistry = ModelRegistry.defaults();
+        MultiProviderLlmClient llmClient = new MultiProviderLlmClient(
+                modelRegistry,
+                MultiProviderLlmClient.defaultApiKeyResolver(dotEnv),
+                provider,
+                baseUrlOverride,
+                RetryPolicy.defaults()
+        );
+        ModelSpec activeModel = llmClient.resolveModel(modelRef);
+        String apiKey = llmClient.resolveApiKey(activeModel);
+        final int[] contextWindowHolder = {
+                contextWindowStr.isBlank() ? activeModel.contextWindow() : Integer.parseInt(contextWindowStr)
+        };
+
+        if (!activeModel.apiKeyEnvVar().isBlank() && apiKey.isBlank()) {
+            System.out.println("[Pi-Java] 未检测到 " + activeModel.apiKeyEnvVar()
+                    + " 或 PI_API_KEY（可配置环境变量或项目根目录 .env）。");
             System.out.println("  • 离线体验完整机制: mvn exec:java -Dexec.args=\"--demo\"");
-            System.out.println("  • 接真实模型运行:   PI_API_KEY=sk-xxx PI_BASE_URL=https://api.deepseek.com/v1 PI_MODEL=deepseek-v4-flash mvn exec:java");
+            System.out.println("  • DeepSeek:  DEEPSEEK_API_KEY=sk-xxx PI_MODEL=deepseek/deepseek-chat mvn exec:java");
+            System.out.println("  • Anthropic: ANTHROPIC_API_KEY=sk-ant-xxx PI_MODEL=anthropic/claude-sonnet-4-20250514 mvn exec:java");
+            System.out.println("  • Gemini:    GEMINI_API_KEY=AIza-xxx PI_MODEL=google/gemini-2.5-flash mvn exec:java");
             return;
         }
 
-        LlmClient llmClient = new OpenAiCompatibleLlmClient(baseUrl, apiKey);
         ToolRegistry tools = BuiltInTools.createDefault(workspace);
         TreeSessionManager sessionManager = new TreeSessionManager(sessionFile);
         ContextCompactor.Settings compactionSettings = ContextCompactor.Settings.defaults();
 
-        Agent agent = new Agent(llmClient, tools, model, DEFAULT_SYSTEM_PROMPT);
+        Agent agent = new Agent(llmClient, tools, activeModel.qualifiedId(), DEFAULT_SYSTEM_PROMPT);
         agent.replaceMessages(sessionManager.buildContextMessages());
 
         // Subscribe to AgentEvent stream: render to console + persist on MESSAGE_END
@@ -78,17 +97,19 @@ public class PiCliApp {
 
         if (oncePrompt != null) {
             System.out.println("=== Pi Java Core Runtime (One-Shot) ===");
-            System.out.println("Model: " + model + " | BaseURL: " + baseUrl);
+            System.out.println("Model: " + activeModel.qualifiedId() + " [" + activeModel.protocol()
+                    + "] | BaseURL: " + activeModel.baseUrl());
             System.out.println("User: " + oncePrompt + "\n");
             agent.prompt(oncePrompt);
             return;
         }
 
         System.out.println("=== Pi Java Core Runtime ===");
-        System.out.println("Model: " + model + " | BaseURL: " + baseUrl);
+        System.out.println("Model: " + activeModel.qualifiedId() + " [" + activeModel.protocol()
+                + "] | BaseURL: " + activeModel.baseUrl() + " | ContextWindow: " + contextWindowHolder[0]);
         System.out.println("Workspace: " + workspace.toAbsolutePath());
         System.out.println("Session: " + sessionFile + " (loaded " + agent.getMessages().size() + " context msgs)");
-        System.out.println("Commands: /abort | /steer <msg> | /followup <msg> | /compact | /tree | /branch <id> | /exit\n");
+        System.out.println("Commands: /models | /model <provider/id> | /abort | /steer <msg> | /followup <msg> | /compact | /tree | /branch <id> | /exit\n");
 
         ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
             Thread t = new Thread(r, "pi-agent-worker");
@@ -141,12 +162,34 @@ public class PiCliApp {
                     System.out.println("[branch] 已切换至历史节点 " + targetId + "，当前上下文消息数=" + agent.getMessages().size());
                     continue;
                 }
+                if ("/models".equals(line)) {
+                    printModels(modelRegistry, agent.getModel());
+                    continue;
+                }
+                if (line.startsWith("/model ")) {
+                    if (agent.isRunning()) {
+                        System.out.println("[model] 请先等待当前任务完成或 /abort。");
+                        continue;
+                    }
+                    String targetRef = line.substring(7).trim();
+                    try {
+                        ModelSpec next = llmClient.resolveModel(targetRef);
+                        agent.setModel(next.qualifiedId());
+                        contextWindowHolder[0] = next.contextWindow();
+                        System.out.println("[model] 已切换模型为 " + next.qualifiedId()
+                                + " [" + next.protocol() + "] (baseUrl=" + next.baseUrl()
+                                + ", contextWindow=" + next.contextWindow() + ")");
+                    } catch (Exception e) {
+                        System.out.println("[model] 切换失败: " + e.getMessage());
+                    }
+                    continue;
+                }
                 if ("/compact".equals(line)) {
                     if (agent.isRunning()) {
                         System.out.println("[compact] 请先等待当前任务完成。");
                         continue;
                     }
-                    runManualCompaction(sessionManager, agent, llmClient, model, compactionSettings);
+                    runManualCompaction(sessionManager, agent, llmClient, agent.getModel(), compactionSettings);
                     continue;
                 }
 
@@ -160,9 +203,9 @@ public class PiCliApp {
                         agent.prompt(line);
                         // Auto-compaction check after turn completes
                         int tokens = ContextCompactor.estimateContextTokens(agent.getMessages());
-                        if (ContextCompactor.shouldCompact(tokens, contextWindow, compactionSettings)) {
+                        if (ContextCompactor.shouldCompact(tokens, contextWindowHolder[0], compactionSettings)) {
                             System.out.println("\n[auto-compact] 上下文估算 " + tokens + " tokens 超阈值，开始自动压缩...");
-                            runManualCompaction(sessionManager, agent, llmClient, model, compactionSettings);
+                            runManualCompaction(sessionManager, agent, llmClient, agent.getModel(), compactionSettings);
                         }
                     } catch (Exception e) {
                         System.err.println("\n[error] " + e.getMessage());
@@ -290,6 +333,19 @@ public class PiCliApp {
         ContextCompactor.Settings smallSettings = new ContextCompactor.Settings(true, 100, 30);
         runManualCompaction(sessionManager, agent, scriptedLlm, "demo-model", smallSettings);
         printTree(sessionManager);
+    }
+
+    private static void printModels(ModelRegistry registry, String activeQualifiedId) {
+        System.out.println("\n=== Built-in Model Catalog ===");
+        for (ModelSpec spec : registry.listModels()) {
+            String marker = spec.qualifiedId().equalsIgnoreCase(activeQualifiedId) ? " *" : "  ";
+            System.out.printf("%s %-38s [%-20s] ctx=%-8d env=%s%n",
+                    marker,
+                    spec.qualifiedId(),
+                    spec.protocol(),
+                    spec.contextWindow(),
+                    spec.apiKeyEnvVar().isBlank() ? "(none)" : spec.apiKeyEnvVar());
+        }
     }
 
     private static Map<String, String> loadDotEnv(Path path) {
