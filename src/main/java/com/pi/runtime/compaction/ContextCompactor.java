@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -287,6 +288,34 @@ public final class ContextCompactor {
      */
     public static boolean shouldCompact(int contextTokens, int contextWindow, Settings settings) {
         return settings.isEnabled() && contextTokens > contextWindow - settings.getReserveTokens();
+    }
+
+    /**
+     * 判断上游模型返回的错误是否属于“上下文窗口溢出（Context Overflow）”。
+     * 覆盖 OpenAI / DeepSeek / Anthropic / Google Gemini 等主流厂商的典型溢出错误文案，
+     * 供 Agent 自动触发应急压缩并无缝续跑（对应 Pi 原版 overflow auto-compaction recovery）。
+     *
+     * @param message 模型返回的助手消息
+     * @return true 表示上下文溢出错误
+     */
+    public static boolean isContextOverflowError(AgentMessage message) {
+        if (message == null || message.getStopReason() != AgentMessage.StopReason.ERROR) {
+            return false;
+        }
+        String err = message.getErrorMessage();
+        if (err == null || err.trim().isEmpty()) {
+            return false;
+        }
+        String lower = err.toLowerCase(Locale.ROOT);
+        return lower.contains("context_length_exceeded")
+                || lower.contains("maximum context length")
+                || lower.contains("prompt is too long")
+                || lower.contains("exceed context limit")
+                || lower.contains("exceeds the maximum number of tokens")
+                || lower.contains("token count exceeds")
+                || lower.contains("too many tokens")
+                || lower.contains("request too large")
+                || lower.contains("context window");
     }
 
     /**
@@ -581,7 +610,7 @@ public final class ContextCompactor {
                 }
                 if ("read_file".equals(tc.getName())) {
                     readFiles.add(path);
-                } else if ("write_file".equals(tc.getName())) {
+                } else if ("write_file".equals(tc.getName()) || "edit_file".equals(tc.getName())) {
                     modifiedFiles.add(path);
                 }
             }

@@ -221,4 +221,44 @@ class AgentLoopTest {
         List<AgentMessage> msgs = agent.prompt("loop test");
         assertEquals("stopped after loop guard", msgs.get(msgs.size() - 1).getText());
     }
+
+    @Test
+    void testContextOverflowAutoCompactionAndContinueRun() {
+        ToolRegistry tools = new ToolRegistry();
+        AtomicInteger llmCalls = new AtomicInteger(0);
+        AtomicInteger compactCalls = new AtomicInteger(0);
+
+        LlmClient mockLlm = (req, onDelta, ct) -> {
+            int n = llmCalls.incrementAndGet();
+            if (n == 1) {
+                return AgentMessage.assistantError(
+                        AgentMessage.StopReason.ERROR,
+                        "HTTP 400: This model's maximum context length is 128000 tokens (context_length_exceeded)");
+            }
+            // 续跑时应能看到压缩摘要 + 原用户提问（且用户提问不被重复追加）
+            assertEquals(2, req.getMessages().size());
+            assertEquals(AgentMessage.Role.COMPACTION_SUMMARY, req.getMessages().get(0).getRole());
+            assertEquals("fix the bug", req.getMessages().get(1).getText());
+            return AgentMessage.assistant(
+                    "recovered after compaction",
+                    Collections.<AgentMessage.ToolCall>emptyList(),
+                    AgentMessage.StopReason.STOP,
+                    null);
+        };
+
+        final Agent agent = new Agent(mockLlm, tools, "mock", "sys");
+        List<AgentMessage> result = agent.promptWithOverflowRecovery("fix the bug", () -> {
+            compactCalls.incrementAndGet();
+            // 模拟压缩后用摘要 + 原用户提问重建上下文
+            List<AgentMessage> compacted = new ArrayList<AgentMessage>();
+            compacted.add(AgentMessage.compactionSummary("## Goal\nCompacted history"));
+            compacted.addAll(agent.getMessages());
+            agent.replaceMessages(compacted);
+            return Boolean.TRUE;
+        }, 2);
+
+        assertEquals(2, llmCalls.get());
+        assertEquals(1, compactCalls.get());
+        assertEquals("recovered after compaction", result.get(result.size() - 1).getText());
+    }
 }

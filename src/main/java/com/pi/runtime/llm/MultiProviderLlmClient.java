@@ -145,10 +145,23 @@ public class MultiProviderLlmClient implements LlmClient {
     }
 
     /**
-     * 统一流式调用入口：解析模型 -> 路由协议适配器 -> 带指数退避重试执行。
+     * 统一流式调用入口（不传思考回调）。
      */
     @Override
     public AgentMessage stream(LlmRequest request, Consumer<String> onTextDelta, CancelToken cancelToken) {
+        return stream(request, onTextDelta, null, cancelToken);
+    }
+
+    /**
+     * 统一流式调用入口：解析模型 -> 路由协议适配器（透传思考过程回调） -> 带指数退避重试执行。
+     */
+    @Override
+    public AgentMessage stream(
+            LlmRequest request,
+            Consumer<String> onTextDelta,
+            Consumer<String> onReasoningDelta,
+            CancelToken cancelToken
+    ) {
         ModelSpec spec = resolveModel(request.getModel());
         ProviderAdapter adapter = adapters.get(spec.getProtocol());
         if (adapter == null) {
@@ -166,7 +179,7 @@ public class MultiProviderLlmClient implements LlmClient {
                         AgentMessage.StopReason.ABORTED, "Cancelled before attempt " + attempt);
             }
 
-            lastResponse = adapter.stream(spec, apiKey, request, onTextDelta, cancelToken);
+            lastResponse = adapter.stream(spec, apiKey, request, onTextDelta, onReasoningDelta, cancelToken);
             // 成功、用户取消、确定性错误（如 400），或已达最大重试次数时直接返回
             if (!retryPolicy.isRetryable(lastResponse) || attempt == retryPolicy.getMaxAttempts()) {
                 return lastResponse;

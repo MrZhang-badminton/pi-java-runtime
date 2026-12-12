@@ -46,8 +46,12 @@ import java.util.function.Consumer;
 public final class PiCliApp {
 
     private static final String DEFAULT_SYSTEM_PROMPT =
-            "You are Pi-Java, a concise coding agent. Use the provided tools (read_file, write_file, list_dir, run_bash) "
-                    + "to inspect the workspace and answer accurately.";
+            "You are Pi-Java, a concise coding agent. Use the provided tools "
+                    + "(read_file, write_file, edit_file, grep_search, list_dir, run_bash) "
+                    + "to inspect and edit the workspace accurately. Prefer edit_file over write_file for targeted changes.";
+
+    /** Context Overflow 自动压缩续跑最大重试次数 */
+    private static final int MAX_OVERFLOW_RECOVERY_RETRIES = 2;
 
     private static final String CMD_STEER_PREFIX = "/steer ";
     private static final String CMD_FOLLOWUP_PREFIX = "/followup ";
@@ -123,20 +127,32 @@ public final class PiCliApp {
         final Agent agent = new Agent(llmClient, tools, activeModel.qualifiedId(), DEFAULT_SYSTEM_PROMPT);
         agent.replaceMessages(sessionManager.buildContextMessages());
 
-        // 订阅 AgentEvent 事件流：统一负责控制台流式渲染与 MESSAGE_END 落盘
+        // 标记当前助手输出是否处于思考流阶段，用于控制 [thinking] / [answer] 分隔提示
+        final boolean[] inReasoningBlock = new boolean[] {false};
+
+        // 订阅 AgentEvent 事件流：统一负责控制台流式渲染（含思考过程）与 MESSAGE_END 落盘
         agent.subscribe(new Consumer<AgentEvent>() {
             @Override
             public void accept(AgentEvent event) {
-                handleEvent(event, sessionManager);
+                handleEvent(event, sessionManager, inReasoningBlock);
             }
         });
+
+        final java.util.function.Supplier<Boolean> overflowCompactor = new java.util.function.Supplier<Boolean>() {
+            @Override
+            public Boolean get() {
+                System.out.println("\n[overflow-recovery] 检测到上下文窗口溢出，正在自动压缩并续跑...");
+                return Boolean.valueOf(
+                        runManualCompaction(sessionManager, agent, llmClient, agent.getModel(), compactionSettings));
+            }
+        };
 
         if (oncePrompt != null) {
             System.out.println("=== Pi Java Core Runtime (One-Shot) ===");
             System.out.println("Model: " + activeModel.qualifiedId() + " [" + activeModel.getProtocol()
                     + "] | BaseURL: " + activeModel.getBaseUrl());
             System.out.println("User: " + oncePrompt + "\n");
-            agent.prompt(oncePrompt);
+            agent.promptWithOverflowRecovery(oncePrompt, overflowCompactor, MAX_OVERFLOW_RECOVERY_RETRIES);
             return;
         }
 
@@ -242,7 +258,7 @@ public final class PiCliApp {
                     @Override
                     public void run() {
                         try {
-                            agent.prompt(line);
+                            agent.promptWithOverflowRecovery(line, overflowCompactor, MAX_OVERFLOW_RECOVERY_RETRIES);
                             // 每轮对话结束后自动检查上下文水位线，超阈值即触发自动压缩
                             int tokens = ContextCompactor.estimateContextTokens(agent.getMessages());
                             if (ContextCompactor.shouldCompact(tokens, contextWindowHolder[0], compactionSettings)) {
@@ -283,21 +299,41 @@ public final class PiCliApp {
         );
     }
 
-    /** 订阅事件统一处理：流式文本直接输出，MESSAGE_END 时落盘到树形会话文件。 */
-    private static void handleEvent(AgentEvent event, TreeSessionManager sessionManager) {
+    /** 订阅事件统一处理：区分思考过程流与正文流输出，并在 MESSAGE_END 时落盘到树形会话文件。 */
+    private static void handleEvent(
+            AgentEvent event,
+            TreeSessionManager sessionManager,
+            boolean[] inReasoningBlock
+    ) {
         switch (event.getType()) {
+            case REASONING_UPDATE:
+                if (!inReasoningBlock[0]) {
+                    System.out.print("\n[thinking] ");
+                    inReasoningBlock[0] = true;
+                }
+                System.out.print(event.getTextDelta());
+                break;
             case MESSAGE_UPDATE:
+                if (inReasoningBlock[0]) {
+                    System.out.print("\n[answer] ");
+                    inReasoningBlock[0] = false;
+                }
                 System.out.print(event.getTextDelta());
                 break;
             case MESSAGE_END:
+                inReasoningBlock[0] = false;
                 if (event.getMessage() != null) {
-                    sessionManager.appendMessage(event.getMessage());
+                    // 上下文溢出产生的临时 ERROR 消息不落盘，避免污染会话树
+                    if (!ContextCompactor.isContextOverflowError(event.getMessage())) {
+                        sessionManager.appendMessage(event.getMessage());
+                    }
                     if (event.getMessage().getRole() == AgentMessage.Role.ASSISTANT) {
                         System.out.println();
                     }
                 }
                 break;
             case TOOL_EXECUTION_START:
+                inReasoningBlock[0] = false;
                 System.out.println("\n[tool▶] " + event.getToolName() + " (" + event.getDetail() + ")");
                 break;
             case TOOL_EXECUTION_END:
@@ -315,8 +351,12 @@ public final class PiCliApp {
         }
     }
 
-    /** 执行上下文压缩、写入 COMPACTION 节点并刷新内存上下文。 */
-    private static void runManualCompaction(
+    /**
+     * 执行上下文压缩、写入 COMPACTION 节点并刷新内存上下文。
+     *
+     * @return true 表示压缩成功，false 表示当前无可压缩内容
+     */
+    private static boolean runManualCompaction(
             TreeSessionManager sessionManager,
             Agent agent,
             LlmClient llmClient,
@@ -327,7 +367,7 @@ public final class PiCliApp {
                 ContextCompactor.prepareCompaction(sessionManager.getActivePath(), settings);
         if (prep == null) {
             System.out.println("[compact] 当前无可压缩内容。");
-            return;
+            return false;
         }
         ContextCompactor.CompactResult res = ContextCompactor.compact(
                 prep, llmClient, model, settings.getReserveTokens(), new CancelToken());
@@ -344,6 +384,7 @@ public final class PiCliApp {
                         + ", retainedTail=" + res.getRetainedTail().size()
                         + ", readFiles=" + res.getReadFiles()
                         + ", modifiedFiles=" + res.getModifiedFiles()));
+        return true;
     }
 
     /** 打印当前会话树的所有节点与活跃叶子标记。 */
@@ -421,10 +462,11 @@ public final class PiCliApp {
         ToolRegistry tools = BuiltInTools.createDefault(workspace);
         final TreeSessionManager sessionManager = new TreeSessionManager(null);
         Agent agent = new Agent(scriptedLlm, tools, "demo-model", DEFAULT_SYSTEM_PROMPT);
+        final boolean[] demoReasoning = new boolean[] {false};
         agent.subscribe(new Consumer<AgentEvent>() {
             @Override
             public void accept(AgentEvent ev) {
-                handleEvent(ev, sessionManager);
+                handleEvent(ev, sessionManager, demoReasoning);
             }
         });
 

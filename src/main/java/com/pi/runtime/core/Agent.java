@@ -1,5 +1,6 @@
 package com.pi.runtime.core;
 
+import com.pi.runtime.compaction.ContextCompactor;
 import com.pi.runtime.llm.LlmClient;
 import com.pi.runtime.model.AgentEvent;
 import com.pi.runtime.model.AgentMessage;
@@ -14,6 +15,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /**
  * 有状态 Agent 门面类（对应 Pi 原版 packages/agent/src/agent.ts）。
@@ -143,6 +145,88 @@ public class Agent {
             this.activeCancelToken = null;
             running.set(false);
         }
+    }
+
+    /**
+     * 从当前上下文直接续跑（不重复追加用户输入，对应 Pi 原版 agentLoopContinue）。
+     * 常用于 Context Overflow 压缩后或瞬时异常恢复后的自动续跑。
+     *
+     * @return 本次续跑期间新产生的消息列表
+     */
+    public List<AgentMessage> continueRun() {
+        if (!running.compareAndSet(false, true)) {
+            throw new IllegalStateException(
+                    "Agent is already processing a prompt. Use steer() or followUp() to queue messages, or abort().");
+        }
+        CancelToken token = new CancelToken();
+        this.activeCancelToken = token;
+        try {
+            AgentLoop.Config config = new AgentLoop.Config(
+                    model,
+                    systemPrompt,
+                    maxSteps,
+                    maxTokensPerCall,
+                    DEFAULT_MAX_IDENTICAL_TOOL_CALLS,
+                    () -> drainQueue(steeringQueue),
+                    () -> drainQueue(followUpQueue)
+            );
+            return loop.runContinue(messages, config, token, this::emit);
+        } finally {
+            this.activeCancelToken = null;
+            running.set(false);
+        }
+    }
+
+    /**
+     * 带 Context Overflow 自动压缩续跑能力的对话入口：
+     * 当上游返回上下文超长错误时，自动清理末尾失败消息 -> 调用 compactAndReload 压缩并刷新上下文 -> 自动 continueRun() 续跑。
+     *
+     * @param userText           用户输入文本
+     * @param compactAndReload   触发压缩并调用 replaceMessages 刷新上下文的回调，返回 true 表示压缩成功可续跑
+     * @param maxRecoveryRetries 最大溢出恢复重试次数（建议 1~2）
+     * @return 最终一次执行产出的消息列表
+     */
+    public List<AgentMessage> promptWithOverflowRecovery(
+            String userText,
+            Supplier<Boolean> compactAndReload,
+            int maxRecoveryRetries
+    ) {
+        List<AgentMessage> produced = prompt(userText);
+        if (compactAndReload == null || maxRecoveryRetries <= 0) {
+            return produced;
+        }
+        for (int attempt = 1; attempt <= maxRecoveryRetries; attempt++) {
+            AgentMessage last = produced.isEmpty() ? null : produced.get(produced.size() - 1);
+            if (!ContextCompactor.isContextOverflowError(last)) {
+                return produced;
+            }
+            // 移除因溢出失败的尾部 ERROR 消息，确保续跑时最后一条是合法的 USER 或 TOOL_RESULT
+            removeTrailingErrorMessage();
+            Boolean compacted = compactAndReload.get();
+            if (!Boolean.TRUE.equals(compacted)) {
+                return produced;
+            }
+            produced = continueRun();
+        }
+        return produced;
+    }
+
+    /**
+     * 若当前上下文最后一条是 ERROR 状态的助手消息则将其移除（用于溢出恢复前清理脏尾）。
+     *
+     * @return true 表示确实移除了末尾错误消息
+     */
+    public boolean removeTrailingErrorMessage() {
+        if (running.get() || messages.isEmpty()) {
+            return false;
+        }
+        AgentMessage last = messages.get(messages.size() - 1);
+        if (last.getRole() == AgentMessage.Role.ASSISTANT
+                && last.getStopReason() == AgentMessage.StopReason.ERROR) {
+            messages.remove(messages.size() - 1);
+            return true;
+        }
+        return false;
     }
 
     /**

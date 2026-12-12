@@ -56,8 +56,19 @@ public class GoogleGeminiAdapter implements ProviderAdapter {
         return ApiProtocol.GOOGLE_GENERATIVE_AI;
     }
 
+    @Override
+    public AgentMessage stream(
+            ModelSpec model,
+            String apiKey,
+            LlmClient.LlmRequest request,
+            Consumer<String> onTextDelta,
+            CancelToken cancelToken
+    ) {
+        return stream(model, apiKey, request, onTextDelta, null, cancelToken);
+    }
+
     /**
-     * 向 Gemini streamGenerateContent 端点发起流式请求并解析 SSE 响应。
+     * 向 Gemini streamGenerateContent 端点发起流式请求并解析 SSE 响应（支持 thought 思考块）。
      */
     @Override
     public AgentMessage stream(
@@ -65,6 +76,7 @@ public class GoogleGeminiAdapter implements ProviderAdapter {
             String apiKey,
             LlmClient.LlmRequest request,
             Consumer<String> onTextDelta,
+            Consumer<String> onReasoningDelta,
             CancelToken cancelToken
     ) {
         if (cancelToken != null && cancelToken.isCancelled()) {
@@ -105,7 +117,7 @@ public class GoogleGeminiAdapter implements ProviderAdapter {
                 });
             }
 
-            return parseSseStream(stream, onTextDelta, cancelToken);
+            return parseSseStream(stream, onTextDelta, onReasoningDelta, cancelToken);
         } catch (Exception e) {
             if (cancelToken != null && cancelToken.isCancelled()) {
                 return AgentMessage.assistantError(AgentMessage.StopReason.ABORTED, "Request aborted by user");
@@ -219,20 +231,34 @@ public class GoogleGeminiAdapter implements ProviderAdapter {
     }
 
     /**
-     * 逐行解析 Gemini SSE 响应，提取增量文本、functionCall 与 usageMetadata。
-     *
-     * @param stream      HTTP 响应流
-     * @param onTextDelta 文本增量回调
-     * @param cancelToken 取消令牌
-     * @return 完整助手消息
-     * @throws Exception IO 或 JSON 解析异常
+     * 逐行解析 Gemini SSE 响应（兼容不传思考回调的旧签名）。
      */
     AgentMessage parseSseStream(
             InputStream stream,
             Consumer<String> onTextDelta,
             CancelToken cancelToken
     ) throws Exception {
+        return parseSseStream(stream, onTextDelta, null, cancelToken);
+    }
+
+    /**
+     * 逐行解析 Gemini SSE 响应，提取正文增量、thought 思考块、functionCall 与 usageMetadata。
+     *
+     * @param stream           HTTP 响应流
+     * @param onTextDelta      正文文本增量回调
+     * @param onReasoningDelta 思考过程增量回调（可为 null）
+     * @param cancelToken      取消令牌
+     * @return 完整助手消息
+     * @throws Exception IO 或 JSON 解析异常
+     */
+    AgentMessage parseSseStream(
+            InputStream stream,
+            Consumer<String> onTextDelta,
+            Consumer<String> onReasoningDelta,
+            CancelToken cancelToken
+    ) throws Exception {
         StringBuilder textBuilder = new StringBuilder();
+        StringBuilder reasoningBuilder = new StringBuilder();
         List<AgentMessage.ToolCall> toolCalls = new ArrayList<AgentMessage.ToolCall>();
         String finishReasonRaw = null;
         AgentMessage.Usage usage = null;
@@ -286,10 +312,19 @@ public class GoogleGeminiAdapter implements ProviderAdapter {
                                 continue;
                             }
                             String delta = part.getString("text");
+                            boolean isThought = Boolean.TRUE.equals(part.getBoolean("thought"));
                             if (delta != null && !delta.isEmpty()) {
-                                textBuilder.append(delta);
-                                if (onTextDelta != null) {
-                                    onTextDelta.accept(delta);
+                                if (isThought) {
+                                    // Gemini 思考模型的 thought=true 文本归入思考流，不混入最终正文
+                                    reasoningBuilder.append(delta);
+                                    if (onReasoningDelta != null) {
+                                        onReasoningDelta.accept(delta);
+                                    }
+                                } else {
+                                    textBuilder.append(delta);
+                                    if (onTextDelta != null) {
+                                        onTextDelta.accept(delta);
+                                    }
                                 }
                             }
                             JSONObject fc = part.getJSONObject("functionCall");
@@ -313,7 +348,8 @@ public class GoogleGeminiAdapter implements ProviderAdapter {
         }
 
         AgentMessage.StopReason stopReason = mapFinishReason(finishReasonRaw, !toolCalls.isEmpty());
-        return AgentMessage.assistant(textBuilder.toString(), toolCalls, stopReason, usage);
+        return AgentMessage.assistant(
+                textBuilder.toString(), reasoningBuilder.toString(), toolCalls, stopReason, usage);
     }
 
     /** 将 Gemini finishReason（MAX_TOKENS / STOP）映射为内部统一 {@link AgentMessage.StopReason}。 */

@@ -19,6 +19,8 @@ public final class AgentEvent {
         TURN_START,
         /** 一条消息（用户输入 / 助手流式回复 / 工具结果）开始 */
         MESSAGE_START,
+        /** 助手流式思考/推理过程增量更新（DeepSeek reasoning_content / Claude thinking） */
+        REASONING_UPDATE,
         /** 助手流式文本增量更新 */
         MESSAGE_UPDATE,
         /** 一条消息完整结束（外层订阅者通常在此落盘） */
@@ -105,6 +107,11 @@ public final class AgentEvent {
     /** 构造流式文本增量事件（MESSAGE_UPDATE）。 */
     public static AgentEvent delta(String textDelta) {
         return new AgentEvent(Type.MESSAGE_UPDATE, null, textDelta, null, null, null);
+    }
+
+    /** 构造流式思考/推理增量事件（REASONING_UPDATE）。 */
+    public static AgentEvent reasoningDelta(String reasoningDelta) {
+        return new AgentEvent(Type.REASONING_UPDATE, null, reasoningDelta, null, null, null);
     }
 
     /** 构造工具启停事件（TOOL_EXECUTION_START / TOOL_EXECUTION_END）。 */

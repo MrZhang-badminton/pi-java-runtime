@@ -59,8 +59,19 @@ public class AnthropicMessagesAdapter implements ProviderAdapter {
         return ApiProtocol.ANTHROPIC_MESSAGES;
     }
 
+    @Override
+    public AgentMessage stream(
+            ModelSpec model,
+            String apiKey,
+            LlmClient.LlmRequest request,
+            Consumer<String> onTextDelta,
+            CancelToken cancelToken
+    ) {
+        return stream(model, apiKey, request, onTextDelta, null, cancelToken);
+    }
+
     /**
-     * 向 Anthropic /v1/messages 发起流式请求并解析 SSE 事件流。
+     * 向 Anthropic /v1/messages 发起流式请求并解析 SSE 事件流（支持 thinking_delta 思考流）。
      */
     @Override
     public AgentMessage stream(
@@ -68,6 +79,7 @@ public class AnthropicMessagesAdapter implements ProviderAdapter {
             String apiKey,
             LlmClient.LlmRequest request,
             Consumer<String> onTextDelta,
+            Consumer<String> onReasoningDelta,
             CancelToken cancelToken
     ) {
         if (cancelToken != null && cancelToken.isCancelled()) {
@@ -109,7 +121,7 @@ public class AnthropicMessagesAdapter implements ProviderAdapter {
                 });
             }
 
-            return parseSseStream(stream, onTextDelta, cancelToken);
+            return parseSseStream(stream, onTextDelta, onReasoningDelta, cancelToken);
         } catch (Exception e) {
             if (cancelToken != null && cancelToken.isCancelled()) {
                 return AgentMessage.assistantError(AgentMessage.StopReason.ABORTED, "Request aborted by user");
@@ -270,20 +282,35 @@ public class AnthropicMessagesAdapter implements ProviderAdapter {
     }
 
     /**
-     * 解析 Anthropic SSE 事件流（message_start -> content_block_start/delta/stop -> message_delta -> message_stop）。
-     *
-     * @param stream      HTTP 响应流
-     * @param onTextDelta 文本增量回调
-     * @param cancelToken 取消令牌
-     * @return 完整助手消息
-     * @throws Exception IO 或 JSON 解析异常
+     * 解析 Anthropic SSE 事件流（兼容不传思考回调的旧签名）。
      */
     AgentMessage parseSseStream(
             InputStream stream,
             Consumer<String> onTextDelta,
             CancelToken cancelToken
     ) throws Exception {
+        return parseSseStream(stream, onTextDelta, null, cancelToken);
+    }
+
+    /**
+     * 解析 Anthropic SSE 事件流（message_start -> content_block_start/delta/stop -> message_delta -> message_stop），
+     * 支持 text_delta、thinking_delta 与 input_json_delta。
+     *
+     * @param stream           HTTP 响应流
+     * @param onTextDelta      正文文本增量回调
+     * @param onReasoningDelta 思考过程增量回调（可为 null）
+     * @param cancelToken      取消令牌
+     * @return 完整助手消息
+     * @throws Exception IO 或 JSON 解析异常
+     */
+    AgentMessage parseSseStream(
+            InputStream stream,
+            Consumer<String> onTextDelta,
+            Consumer<String> onReasoningDelta,
+            CancelToken cancelToken
+    ) throws Exception {
         StringBuilder textBuilder = new StringBuilder();
+        StringBuilder reasoningBuilder = new StringBuilder();
         Map<Integer, ToolCallAccumulator> toolAccumulators = new TreeMap<Integer, ToolCallAccumulator>();
         String stopReasonRaw = null;
         int inputTokens = 0;
@@ -346,6 +373,15 @@ public class AnthropicMessagesAdapter implements ProviderAdapter {
                                 onTextDelta.accept(deltaText);
                             }
                         }
+                    } else if ("thinking_delta".equals(deltaType)) {
+                        // Claude Extended Thinking 的思考块增量
+                        String thinkingText = delta.getString("thinking");
+                        if (thinkingText != null && !thinkingText.isEmpty()) {
+                            reasoningBuilder.append(thinkingText);
+                            if (onReasoningDelta != null) {
+                                onReasoningDelta.accept(thinkingText);
+                            }
+                        }
                     } else if ("input_json_delta".equals(deltaType)) {
                         // 工具调用的 JSON 参数通过 partial_json 分片流式下发，按 index 拼接
                         ToolCallAccumulator acc = toolAccumulators.get(Integer.valueOf(idx));
@@ -386,7 +422,8 @@ public class AnthropicMessagesAdapter implements ProviderAdapter {
         AgentMessage.Usage usage = total > 0
                 ? new AgentMessage.Usage(inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, total)
                 : null;
-        return AgentMessage.assistant(textBuilder.toString(), toolCalls, stopReason, usage);
+        return AgentMessage.assistant(
+                textBuilder.toString(), reasoningBuilder.toString(), toolCalls, stopReason, usage);
     }
 
     /** 将拼接完成的工具参数 JSON 反序列化为 Map；若因截断导致 JSON 残缺，保留原始文本便于排查。 */

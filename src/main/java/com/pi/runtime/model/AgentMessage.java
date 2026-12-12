@@ -159,6 +159,8 @@ public class AgentMessage {
 
     private Role role;
     private String text;
+    /** 思考/推理过程文本（DeepSeek reasoning_content / Claude thinking / Gemini thought） */
+    private String reasoningText;
     private List<ToolCall> toolCalls;
     private String toolCallId;
     private String toolName;
@@ -180,11 +182,23 @@ public class AgentMessage {
         return m;
     }
 
-    /** 构造一条助手回复消息。 */
+    /** 构造一条助手回复消息（不含思考过程）。 */
     public static AgentMessage assistant(String text, List<ToolCall> toolCalls, StopReason stopReason, Usage usage) {
+        return assistant(text, null, toolCalls, stopReason, usage);
+    }
+
+    /** 构造一条助手回复消息（可附带思考/推理过程文本）。 */
+    public static AgentMessage assistant(
+            String text,
+            String reasoningText,
+            List<ToolCall> toolCalls,
+            StopReason stopReason,
+            Usage usage
+    ) {
         AgentMessage m = new AgentMessage();
         m.role = Role.ASSISTANT;
         m.text = text == null ? "" : text;
+        m.reasoningText = (reasoningText == null || reasoningText.isEmpty()) ? null : reasoningText;
         m.toolCalls = toolCalls == null ? new ArrayList<ToolCall>() : new ArrayList<ToolCall>(toolCalls);
         m.stopReason = stopReason == null ? StopReason.STOP : stopReason;
         m.usage = usage;
@@ -235,6 +249,14 @@ public class AgentMessage {
 
     public void setText(String text) {
         this.text = text;
+    }
+
+    public String getReasoningText() {
+        return reasoningText;
+    }
+
+    public void setReasoningText(String reasoningText) {
+        this.reasoningText = reasoningText;
     }
 
     public List<ToolCall> getToolCalls() {

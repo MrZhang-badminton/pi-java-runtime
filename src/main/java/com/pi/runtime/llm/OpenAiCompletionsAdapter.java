@@ -59,8 +59,19 @@ public class OpenAiCompletionsAdapter implements ProviderAdapter {
         return ApiProtocol.OPENAI_COMPLETIONS;
     }
 
+    @Override
+    public AgentMessage stream(
+            ModelSpec model,
+            String apiKey,
+            LlmClient.LlmRequest request,
+            Consumer<String> onTextDelta,
+            CancelToken cancelToken
+    ) {
+        return stream(model, apiKey, request, onTextDelta, null, cancelToken);
+    }
+
     /**
-     * 向 OpenAI 兼容接口发起流式 POST /chat/completions 请求并解析 SSE 响应。
+     * 向 OpenAI 兼容接口发起流式 POST /chat/completions 请求并解析 SSE 响应（支持 reasoning_content 思考流）。
      */
     @Override
     public AgentMessage stream(
@@ -68,6 +79,7 @@ public class OpenAiCompletionsAdapter implements ProviderAdapter {
             String apiKey,
             LlmClient.LlmRequest request,
             Consumer<String> onTextDelta,
+            Consumer<String> onReasoningDelta,
             CancelToken cancelToken
     ) {
         if (cancelToken != null && cancelToken.isCancelled()) {
@@ -116,7 +128,7 @@ public class OpenAiCompletionsAdapter implements ProviderAdapter {
                 });
             }
 
-            return parseSseStream(stream, onTextDelta, cancelToken);
+            return parseSseStream(stream, onTextDelta, onReasoningDelta, cancelToken);
         } catch (Exception e) {
             if (cancelToken != null && cancelToken.isCancelled()) {
                 return AgentMessage.assistantError(AgentMessage.StopReason.ABORTED, "Request aborted by user");
@@ -240,17 +252,32 @@ public class OpenAiCompletionsAdapter implements ProviderAdapter {
     }
 
     /**
-     * 逐行读取 OpenAI SSE 响应流，实时回调文本增量，并在流结束后拼装完整的 {@link AgentMessage}。
-     *
-     * @param stream      HTTP 响应输入流
-     * @param onTextDelta 文本增量回调
-     * @param cancelToken 取消令牌
-     * @return 完整助手消息
-     * @throws Exception IO 或 JSON 解析异常
+     * 逐行读取 OpenAI SSE 响应流（兼容不传思考回调的旧签名）。
      */
     AgentMessage parseSseStream(InputStream stream, Consumer<String> onTextDelta, CancelToken cancelToken)
             throws Exception {
+        return parseSseStream(stream, onTextDelta, null, cancelToken);
+    }
+
+    /**
+     * 逐行读取 OpenAI SSE 响应流，实时回调正文与思考增量（DeepSeek reasoning_content / OpenRouter reasoning），
+     * 并在流结束后拼装完整的 {@link AgentMessage}。
+     *
+     * @param stream           HTTP 响应输入流
+     * @param onTextDelta      正文文本增量回调
+     * @param onReasoningDelta 思考过程增量回调（可为 null）
+     * @param cancelToken      取消令牌
+     * @return 完整助手消息
+     * @throws Exception IO 或 JSON 解析异常
+     */
+    AgentMessage parseSseStream(
+            InputStream stream,
+            Consumer<String> onTextDelta,
+            Consumer<String> onReasoningDelta,
+            CancelToken cancelToken
+    ) throws Exception {
         StringBuilder fullText = new StringBuilder();
+        StringBuilder reasoningText = new StringBuilder();
         // 使用 TreeMap 保证最终 toolCalls 列表按上游返回的 index 升序排列
         Map<Integer, ToolCallAccumulator> toolAccumulators = new TreeMap<Integer, ToolCallAccumulator>();
         AgentMessage.StopReason stopReason = AgentMessage.StopReason.STOP;
@@ -304,7 +331,19 @@ public class OpenAiCompletionsAdapter implements ProviderAdapter {
                     continue;
                 }
 
-                // 1. 增量文本：累加并实时回调给 CLI 打印
+                // 1. 思考/推理增量（DeepSeek-R1/reasoner 使用 reasoning_content，部分代理使用 reasoning）
+                String reasoningPiece = delta.getString("reasoning_content");
+                if (reasoningPiece == null) {
+                    reasoningPiece = delta.getString("reasoning");
+                }
+                if (reasoningPiece != null && !reasoningPiece.isEmpty()) {
+                    reasoningText.append(reasoningPiece);
+                    if (onReasoningDelta != null) {
+                        onReasoningDelta.accept(reasoningPiece);
+                    }
+                }
+
+                // 2. 增量正文文本：累加并实时回调给 CLI 打印
                 String piece = delta.getString("content");
                 if (piece != null) {
                     fullText.append(piece);
@@ -313,7 +352,7 @@ public class OpenAiCompletionsAdapter implements ProviderAdapter {
                     }
                 }
 
-                // 2. 增量工具调用：按 index 分别拼接 id、函数名与 JSON 参数片段
+                // 3. 增量工具调用：按 index 分别拼接 id、函数名与 JSON 参数片段
                 JSONArray deltaTools = delta.getJSONArray("tool_calls");
                 if (deltaTools != null) {
                     for (int i = 0; i < deltaTools.size(); i++) {
@@ -371,7 +410,7 @@ public class OpenAiCompletionsAdapter implements ProviderAdapter {
         if (!toolCalls.isEmpty() && stopReason == AgentMessage.StopReason.STOP) {
             stopReason = AgentMessage.StopReason.TOOL_USE;
         }
-        return AgentMessage.assistant(fullText.toString(), toolCalls, stopReason, usage);
+        return AgentMessage.assistant(fullText.toString(), reasoningText.toString(), toolCalls, stopReason, usage);
     }
 
     /** 将 OpenAI finish_reason 字符串映射为内部统一 {@link AgentMessage.StopReason}。 */

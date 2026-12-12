@@ -122,7 +122,7 @@ public interface LlmClient {
     }
 
     /**
-     * 发起一次流式大模型请求。
+     * 发起一次流式大模型请求（不区分思考过程）。
      *
      * @param request     统一请求参数
      * @param onTextDelta 每收到一段流式文本增量时的回调
@@ -130,4 +130,23 @@ public interface LlmClient {
      * @return 完整的助手响应消息（包含文本、工具调用、结束原因及 token 统计）
      */
     AgentMessage stream(LlmRequest request, Consumer<String> onTextDelta, CancelToken cancelToken);
+
+    /**
+     * 发起一次支持流式思考过程回调的大模型请求（兼容 DeepSeek reasoning_content / Claude thinking / Gemini thought）。
+     * 默认转发给 3 参 stream 方法，保持对既有 Lambda 与简单实现的完全兼容。
+     *
+     * @param request          统一请求参数
+     * @param onTextDelta      正文文本增量回调
+     * @param onReasoningDelta 思考/推理过程增量回调（可为 null）
+     * @param cancelToken      协作式取消令牌
+     * @return 完整的助手响应消息
+     */
+    default AgentMessage stream(
+            LlmRequest request,
+            Consumer<String> onTextDelta,
+            Consumer<String> onReasoningDelta,
+            CancelToken cancelToken
+    ) {
+        return stream(request, onTextDelta, cancelToken);
+    }
 }

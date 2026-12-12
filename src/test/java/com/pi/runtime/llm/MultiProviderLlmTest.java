@@ -239,4 +239,53 @@ class MultiProviderLlmTest {
         assertEquals(AgentMessage.StopReason.ERROR, geminiResp.getStopReason());
         assertEquals(1, googleAttempts.get());
     }
+
+    @Test
+    void adaptersParseReasoningStreamsAcrossDeepSeekAnthropicAndGemini() throws Exception {
+        // 1. OpenAI / DeepSeek reasoning_content
+        OpenAiCompletionsAdapter openAi = new OpenAiCompletionsAdapter();
+        String deepSeekSse = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"step 1, \"}}]}\n\n"
+                + "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"step 2.\"}}]}\n\n"
+                + "data: {\"choices\":[{\"delta\":{\"content\":\"Final answer.\"},\"finish_reason\":\"stop\"}]}\n\n"
+                + "data: [DONE]\n";
+        List<String> dsReasoning = new ArrayList<String>();
+        List<String> dsText = new ArrayList<String>();
+        AgentMessage dsMsg = openAi.parseSseStream(
+                new ByteArrayInputStream(deepSeekSse.getBytes(StandardCharsets.UTF_8)),
+                dsText::add,
+                dsReasoning::add,
+                new CancelToken());
+        assertEquals("step 1, step 2.", dsMsg.getReasoningText());
+        assertEquals("Final answer.", dsMsg.getText());
+        assertEquals(Arrays.asList("step 1, ", "step 2."), dsReasoning);
+        assertEquals(Collections.singletonList("Final answer."), dsText);
+
+        // 2. Anthropic thinking_delta
+        AnthropicMessagesAdapter anthropic = new AnthropicMessagesAdapter();
+        String claudeSse = "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"analyzing...\"}}\n\n"
+                + "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Done.\"}}\n\n"
+                + "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":10}}\n";
+        List<String> claudeReasoning = new ArrayList<String>();
+        AgentMessage claudeMsg = anthropic.parseSseStream(
+                new ByteArrayInputStream(claudeSse.getBytes(StandardCharsets.UTF_8)),
+                null,
+                claudeReasoning::add,
+                new CancelToken());
+        assertEquals("analyzing...", claudeMsg.getReasoningText());
+        assertEquals("Done.", claudeMsg.getText());
+        assertEquals(Collections.singletonList("analyzing..."), claudeReasoning);
+
+        // 3. Gemini thought=true
+        GoogleGeminiAdapter gemini = new GoogleGeminiAdapter();
+        String geminiSse = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"internal thought\",\"thought\":true},{\"text\":\"visible reply\"}]},\"finishReason\":\"STOP\"}]}\n";
+        List<String> geminiReasoning = new ArrayList<String>();
+        AgentMessage geminiMsg = gemini.parseSseStream(
+                new ByteArrayInputStream(geminiSse.getBytes(StandardCharsets.UTF_8)),
+                null,
+                geminiReasoning::add,
+                new CancelToken());
+        assertEquals("internal thought", geminiMsg.getReasoningText());
+        assertEquals("visible reply", geminiMsg.getText());
+        assertEquals(Collections.singletonList("internal thought"), geminiReasoning);
+    }
 }

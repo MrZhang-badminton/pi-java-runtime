@@ -156,6 +156,50 @@ public class AgentLoop {
             newMessages.add(prompt);
         }
 
+        return executeLoop(contextMessages, newMessages, config, cancelToken, emit);
+    }
+
+    /**
+     * 无缝续跑入口（对应 Pi 原版 packages/agent/src/agent-loop.ts 的 runAgentLoopContinue）：
+     * 沿用已有上下文继续驱动主循环，不重复追加用户输入消息。
+     * 典型场景：发生 Context Overflow 报错 -> 清理失败消息并压缩上下文 -> 调用本方法自动续跑。
+     *
+     * @param contextMessages 已就绪的上下文（末尾消息不能为 ASSISTANT）
+     * @param config          主循环配置
+     * @param cancelToken     协作式取消令牌
+     * @param emit            标准事件发射器
+     * @return 本次续跑期间新产生的所有消息
+     */
+    public List<AgentMessage> runContinue(
+            List<AgentMessage> contextMessages,
+            Config config,
+            CancelToken cancelToken,
+            Consumer<AgentEvent> emit
+    ) {
+        if (contextMessages == null || contextMessages.isEmpty()) {
+            throw new IllegalStateException("Cannot continue: no messages in context");
+        }
+        AgentMessage last = contextMessages.get(contextMessages.size() - 1);
+        if (last.getRole() == AgentMessage.Role.ASSISTANT) {
+            throw new IllegalStateException("Cannot continue from ASSISTANT message");
+        }
+
+        List<AgentMessage> newMessages = new ArrayList<AgentMessage>();
+        emit.accept(AgentEvent.simple(AgentEvent.Type.AGENT_START));
+        emit.accept(AgentEvent.simple(AgentEvent.Type.TURN_START));
+
+        return executeLoop(contextMessages, newMessages, config, cancelToken, emit);
+    }
+
+    /** run() 与 runContinue() 共享的双层核心循环实现。 */
+    private List<AgentMessage> executeLoop(
+            List<AgentMessage> contextMessages,
+            List<AgentMessage> newMessages,
+            Config config,
+            CancelToken cancelToken,
+            Consumer<AgentEvent> emit
+    ) {
+
         boolean firstTurn = true;
         int steps = 0;
         Map<String, Integer> toolCallCounts = new HashMap<String, Integer>(16);
@@ -313,7 +357,10 @@ public class AgentLoop {
 
         emit.accept(AgentEvent.simple(AgentEvent.Type.MESSAGE_START));
         AgentMessage response = llmClient.stream(
-                req, delta -> emit.accept(AgentEvent.delta(delta)), cancelToken);
+                req,
+                delta -> emit.accept(AgentEvent.delta(delta)),
+                reasoning -> emit.accept(AgentEvent.reasoningDelta(reasoning)),
+                cancelToken);
         emit.accept(AgentEvent.message(AgentEvent.Type.MESSAGE_END, response));
         return response;
     }
