@@ -18,29 +18,54 @@ import com.pi.runtime.tool.ToolRegistry;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Scanner;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 /**
- * Minimal runnable CLI for Pi Java Core Runtime.
- * Supports:
- * - Real OpenAI-compatible LLM streaming (env: PI_API_KEY, PI_BASE_URL, PI_MODEL)
- * - Async execution so user can type /abort, /steer <msg>, /followup <msg> WHILE the agent is running
- * - /compact, /tree, /branch <id>, /exit
- * - `--demo` mode: runs an offline scripted multi-tool + compaction + branching demo without an API key
+ * Pi Java Core Runtime 极简命令行入口。
+ *
+ * 【支持能力】
+ * 1. 多厂商真实流式大模型（OpenAI / DeepSeek / Anthropic / Google Gemini / Qwen / Ollama）；
+ * 2. 异步工作线程执行：Agent 运行期间主线程可随时输入 /abort、/steer、/followup；
+ * 3. 运行期命令：/models、/model、/compact、/tree、/branch、/exit；
+ * 4. --demo 离线演示模式与 --once 单次执行模式。
+ *
+ * @author pi-java-runtime
  */
-public class PiCliApp {
+public final class PiCliApp {
 
     private static final String DEFAULT_SYSTEM_PROMPT =
             "You are Pi-Java, a concise coding agent. Use the provided tools (read_file, write_file, list_dir, run_bash) "
                     + "to inspect the workspace and answer accurately.";
 
+    private static final String CMD_STEER_PREFIX = "/steer ";
+    private static final String CMD_FOLLOWUP_PREFIX = "/followup ";
+    private static final String CMD_BRANCH_PREFIX = "/branch ";
+    private static final String CMD_MODEL_PREFIX = "/model ";
+    private static final int TOOL_PREVIEW_MAX_LEN = 120;
+    private static final int TREE_PREVIEW_MAX_LEN = 50;
+    private static final int WORKER_QUEUE_CAPACITY = 16;
+
+    private PiCliApp() {
+    }
+
+    /**
+     * 程序入口。
+     *
+     * @param args 命令行参数（支持 --demo 或 --once "&lt;prompt&gt;"）
+     * @throws Exception 初始化或运行期异常
+     */
     public static void main(String[] args) throws Exception {
         String oncePrompt = null;
         for (int i = 0; i < args.length; i++) {
@@ -53,16 +78,18 @@ public class PiCliApp {
             }
         }
 
-        Map<String, String> dotEnv = loadDotEnv(Path.of(".env"));
+        // 1. 加载 .env 与环境变量配置（系统环境变量 > .env > 默认值）
+        Map<String, String> dotEnv = loadDotEnv(Paths.get(".env"));
         String provider = configValue(dotEnv, "PI_PROVIDER", "");
         String baseUrlOverride = configValue(dotEnv, "PI_BASE_URL", "");
         String modelRef = configValue(dotEnv, "PI_MODEL", "gpt-4o-mini");
         String contextWindowStr = configValue(dotEnv, "PI_CONTEXT_WINDOW", "");
-        Path workspace = Path.of(configValue(dotEnv, "PI_WORKSPACE", System.getProperty("user.dir")));
+        Path workspace = Paths.get(configValue(dotEnv, "PI_WORKSPACE", System.getProperty("user.dir")));
         Path sessionFile = workspace.resolve(".pi-java/session.jsonl");
 
+        // 2. 初始化多厂商模型注册表与统一路由客户端
         ModelRegistry modelRegistry = ModelRegistry.defaults();
-        MultiProviderLlmClient llmClient = new MultiProviderLlmClient(
+        final MultiProviderLlmClient llmClient = new MultiProviderLlmClient(
                 modelRegistry,
                 MultiProviderLlmClient.defaultApiKeyResolver(dotEnv),
                 provider,
@@ -71,12 +98,15 @@ public class PiCliApp {
         );
         ModelSpec activeModel = llmClient.resolveModel(modelRef);
         String apiKey = llmClient.resolveApiKey(activeModel);
-        final int[] contextWindowHolder = {
-                contextWindowStr.isBlank() ? activeModel.contextWindow() : Integer.parseInt(contextWindowStr)
+        final int[] contextWindowHolder = new int[] {
+                contextWindowStr.trim().isEmpty()
+                        ? activeModel.getContextWindow()
+                        : Integer.parseInt(contextWindowStr.trim())
         };
 
-        if (!activeModel.apiKeyEnvVar().isBlank() && apiKey.isBlank()) {
-            System.out.println("[Pi-Java] 未检测到 " + activeModel.apiKeyEnvVar()
+        // 需要鉴权的厂商未配 Key 时给出清晰指引并退出（本地 Ollama 无需 Key）
+        if (!activeModel.getApiKeyEnvVar().trim().isEmpty() && apiKey.trim().isEmpty()) {
+            System.out.println("[Pi-Java] 未检测到 " + activeModel.getApiKeyEnvVar()
                     + " 或 PI_API_KEY（可配置环境变量或项目根目录 .env）。");
             System.out.println("  • 离线体验完整机制: mvn exec:java -Dexec.args=\"--demo\"");
             System.out.println("  • DeepSeek:  DEEPSEEK_API_KEY=sk-xxx PI_MODEL=deepseek/deepseek-chat mvn exec:java");
@@ -85,46 +115,54 @@ public class PiCliApp {
             return;
         }
 
+        // 3. 装配工具集、树形会话管理器与有状态 Agent
         ToolRegistry tools = BuiltInTools.createDefault(workspace);
-        TreeSessionManager sessionManager = new TreeSessionManager(sessionFile);
-        ContextCompactor.Settings compactionSettings = ContextCompactor.Settings.defaults();
+        final TreeSessionManager sessionManager = new TreeSessionManager(sessionFile);
+        final ContextCompactor.Settings compactionSettings = ContextCompactor.Settings.defaults();
 
-        Agent agent = new Agent(llmClient, tools, activeModel.qualifiedId(), DEFAULT_SYSTEM_PROMPT);
+        final Agent agent = new Agent(llmClient, tools, activeModel.qualifiedId(), DEFAULT_SYSTEM_PROMPT);
         agent.replaceMessages(sessionManager.buildContextMessages());
 
-        // Subscribe to AgentEvent stream: render to console + persist on MESSAGE_END
-        agent.subscribe(event -> handleEvent(event, sessionManager));
+        // 订阅 AgentEvent 事件流：统一负责控制台流式渲染与 MESSAGE_END 落盘
+        agent.subscribe(new Consumer<AgentEvent>() {
+            @Override
+            public void accept(AgentEvent event) {
+                handleEvent(event, sessionManager);
+            }
+        });
 
         if (oncePrompt != null) {
             System.out.println("=== Pi Java Core Runtime (One-Shot) ===");
-            System.out.println("Model: " + activeModel.qualifiedId() + " [" + activeModel.protocol()
-                    + "] | BaseURL: " + activeModel.baseUrl());
+            System.out.println("Model: " + activeModel.qualifiedId() + " [" + activeModel.getProtocol()
+                    + "] | BaseURL: " + activeModel.getBaseUrl());
             System.out.println("User: " + oncePrompt + "\n");
             agent.prompt(oncePrompt);
             return;
         }
 
         System.out.println("=== Pi Java Core Runtime ===");
-        System.out.println("Model: " + activeModel.qualifiedId() + " [" + activeModel.protocol()
-                + "] | BaseURL: " + activeModel.baseUrl() + " | ContextWindow: " + contextWindowHolder[0]);
+        System.out.println("Model: " + activeModel.qualifiedId() + " [" + activeModel.getProtocol()
+                + "] | BaseURL: " + activeModel.getBaseUrl() + " | ContextWindow: " + contextWindowHolder[0]);
         System.out.println("Workspace: " + workspace.toAbsolutePath());
         System.out.println("Session: " + sessionFile + " (loaded " + agent.getMessages().size() + " context msgs)");
-        System.out.println("Commands: /models | /model <provider/id> | /abort | /steer <msg> | /followup <msg> | /compact | /tree | /branch <id> | /exit\n");
+        System.out.println("Commands: /models | /model <provider/id> | /abort | /steer <msg> "
+                + "| /followup <msg> | /compact | /tree | /branch <id> | /exit\n");
 
-        ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
-            Thread t = new Thread(r, "pi-agent-worker");
-            t.setDaemon(true);
-            return t;
-        });
+        // 遵循阿里巴巴 Java 开发规范：手动创建有界队列 ThreadPoolExecutor，禁止使用 Executors 快捷方法
+        ExecutorService worker = createAgentWorkerExecutor();
 
         try (Scanner scanner = new Scanner(System.in)) {
             while (true) {
                 if (!agent.isRunning()) {
                     System.out.print("\npi> ");
                 }
-                if (!scanner.hasNextLine()) break;
-                String line = scanner.nextLine().trim();
-                if (line.isEmpty()) continue;
+                if (!scanner.hasNextLine()) {
+                    break;
+                }
+                final String line = scanner.nextLine().trim();
+                if (line.isEmpty()) {
+                    continue;
+                }
 
                 if ("/exit".equals(line) || "/quit".equals(line)) {
                     agent.abort();
@@ -135,14 +173,14 @@ public class PiCliApp {
                     System.out.println("\n[cancel] 已发送取消信号。");
                     continue;
                 }
-                if (line.startsWith("/steer ")) {
-                    String msg = line.substring(7).trim();
+                if (line.startsWith(CMD_STEER_PREFIX)) {
+                    String msg = line.substring(CMD_STEER_PREFIX.length()).trim();
                     agent.steer(msg);
                     System.out.println("[steer] 已注入中途纠偏消息: " + msg);
                     continue;
                 }
-                if (line.startsWith("/followup ")) {
-                    String msg = line.substring(10).trim();
+                if (line.startsWith(CMD_FOLLOWUP_PREFIX)) {
+                    String msg = line.substring(CMD_FOLLOWUP_PREFIX.length()).trim();
                     agent.followUp(msg);
                     System.out.println("[followup] 已加入排队续跑消息: " + msg);
                     continue;
@@ -151,34 +189,35 @@ public class PiCliApp {
                     printTree(sessionManager);
                     continue;
                 }
-                if (line.startsWith("/branch ")) {
+                if (line.startsWith(CMD_BRANCH_PREFIX)) {
                     if (agent.isRunning()) {
                         System.out.println("[branch] 请先等待当前任务完成或 /abort。");
                         continue;
                     }
-                    String targetId = line.substring(8).trim();
+                    String targetId = line.substring(CMD_BRANCH_PREFIX.length()).trim();
                     sessionManager.branchFrom(targetId);
                     agent.replaceMessages(sessionManager.buildContextMessages());
-                    System.out.println("[branch] 已切换至历史节点 " + targetId + "，当前上下文消息数=" + agent.getMessages().size());
+                    System.out.println("[branch] 已切换至历史节点 " + targetId
+                            + "，当前上下文消息数=" + agent.getMessages().size());
                     continue;
                 }
                 if ("/models".equals(line)) {
                     printModels(modelRegistry, agent.getModel());
                     continue;
                 }
-                if (line.startsWith("/model ")) {
+                if (line.startsWith(CMD_MODEL_PREFIX)) {
                     if (agent.isRunning()) {
                         System.out.println("[model] 请先等待当前任务完成或 /abort。");
                         continue;
                     }
-                    String targetRef = line.substring(7).trim();
+                    String targetRef = line.substring(CMD_MODEL_PREFIX.length()).trim();
                     try {
                         ModelSpec next = llmClient.resolveModel(targetRef);
                         agent.setModel(next.qualifiedId());
-                        contextWindowHolder[0] = next.contextWindow();
+                        contextWindowHolder[0] = next.getContextWindow();
                         System.out.println("[model] 已切换模型为 " + next.qualifiedId()
-                                + " [" + next.protocol() + "] (baseUrl=" + next.baseUrl()
-                                + ", contextWindow=" + next.contextWindow() + ")");
+                                + " [" + next.getProtocol() + "] (baseUrl=" + next.getBaseUrl()
+                                + ", contextWindow=" + next.getContextWindow() + ")");
                     } catch (Exception e) {
                         System.out.println("[model] 切换失败: " + e.getMessage());
                     }
@@ -198,19 +237,24 @@ public class PiCliApp {
                     continue;
                 }
 
-                worker.submit(() -> {
-                    try {
-                        agent.prompt(line);
-                        // Auto-compaction check after turn completes
-                        int tokens = ContextCompactor.estimateContextTokens(agent.getMessages());
-                        if (ContextCompactor.shouldCompact(tokens, contextWindowHolder[0], compactionSettings)) {
-                            System.out.println("\n[auto-compact] 上下文估算 " + tokens + " tokens 超阈值，开始自动压缩...");
-                            runManualCompaction(sessionManager, agent, llmClient, agent.getModel(), compactionSettings);
+                // 异步提交给单工作线程执行，解放主线程持续监听 /abort、/steer 等交互命令
+                worker.submit(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            agent.prompt(line);
+                            // 每轮对话结束后自动检查上下文水位线，超阈值即触发自动压缩
+                            int tokens = ContextCompactor.estimateContextTokens(agent.getMessages());
+                            if (ContextCompactor.shouldCompact(tokens, contextWindowHolder[0], compactionSettings)) {
+                                System.out.println("\n[auto-compact] 上下文估算 " + tokens + " tokens 超阈值，开始自动压缩...");
+                                runManualCompaction(
+                                        sessionManager, agent, llmClient, agent.getModel(), compactionSettings);
+                            }
+                        } catch (Exception e) {
+                            System.err.println("\n[error] " + e.getMessage());
+                        } finally {
+                            System.out.print("\npi> ");
                         }
-                    } catch (Exception e) {
-                        System.err.println("\n[error] " + e.getMessage());
-                    } finally {
-                        System.out.print("\npi> ");
                     }
                 });
             }
@@ -219,29 +263,59 @@ public class PiCliApp {
         }
     }
 
+    /** 创建显式命名、有界队列的单工作线程池（符合阿里巴巴开发规范）。 */
+    private static ExecutorService createAgentWorkerExecutor() {
+        return new ThreadPoolExecutor(
+                1,
+                1,
+                0L,
+                TimeUnit.MILLISECONDS,
+                new LinkedBlockingQueue<Runnable>(WORKER_QUEUE_CAPACITY),
+                new ThreadFactory() {
+                    @Override
+                    public Thread newThread(Runnable r) {
+                        Thread t = new Thread(r, "pi-agent-worker");
+                        t.setDaemon(true);
+                        return t;
+                    }
+                },
+                new ThreadPoolExecutor.AbortPolicy()
+        );
+    }
+
+    /** 订阅事件统一处理：流式文本直接输出，MESSAGE_END 时落盘到树形会话文件。 */
     private static void handleEvent(AgentEvent event, TreeSessionManager sessionManager) {
-        switch (event.type()) {
-            case MESSAGE_UPDATE -> System.out.print(event.textDelta());
-            case MESSAGE_END -> {
-                if (event.message() != null) {
-                    sessionManager.appendMessage(event.message());
-                    if (event.message().getRole() == AgentMessage.Role.ASSISTANT) {
+        switch (event.getType()) {
+            case MESSAGE_UPDATE:
+                System.out.print(event.getTextDelta());
+                break;
+            case MESSAGE_END:
+                if (event.getMessage() != null) {
+                    sessionManager.appendMessage(event.getMessage());
+                    if (event.getMessage().getRole() == AgentMessage.Role.ASSISTANT) {
                         System.out.println();
                     }
                 }
-            }
-            case TOOL_EXECUTION_START ->
-                    System.out.println("\n[tool▶] " + event.toolName() + " (" + event.detail() + ")");
-            case TOOL_EXECUTION_END -> {
-                String preview = event.detail() == null ? "" : event.detail().replace("\n", " ");
-                if (preview.length() > 120) preview = preview.substring(0, 120) + "...";
-                System.out.println("[tool✔] " + event.toolName() + " => " + preview);
-            }
-            case COMPACTION_DONE -> System.out.println("\n[compact✔] " + event.detail());
-            default -> {}
+                break;
+            case TOOL_EXECUTION_START:
+                System.out.println("\n[tool▶] " + event.getToolName() + " (" + event.getDetail() + ")");
+                break;
+            case TOOL_EXECUTION_END:
+                String preview = event.getDetail() == null ? "" : event.getDetail().replace("\n", " ");
+                if (preview.length() > TOOL_PREVIEW_MAX_LEN) {
+                    preview = preview.substring(0, TOOL_PREVIEW_MAX_LEN) + "...";
+                }
+                System.out.println("[tool✔] " + event.getToolName() + " => " + preview);
+                break;
+            case COMPACTION_DONE:
+                System.out.println("\n[compact✔] " + event.getDetail());
+                break;
+            default:
+                break;
         }
     }
 
+    /** 执行上下文压缩、写入 COMPACTION 节点并刷新内存上下文。 */
     private static void runManualCompaction(
             TreeSessionManager sessionManager,
             Agent agent,
@@ -249,21 +323,30 @@ public class PiCliApp {
             String model,
             ContextCompactor.Settings settings
     ) {
-        ContextCompactor.Preparation prep = ContextCompactor.prepareCompaction(sessionManager.getActivePath(), settings);
+        ContextCompactor.Preparation prep =
+                ContextCompactor.prepareCompaction(sessionManager.getActivePath(), settings);
         if (prep == null) {
             System.out.println("[compact] 当前无可压缩内容。");
             return;
         }
         ContextCompactor.CompactResult res = ContextCompactor.compact(
-                prep, llmClient, model, settings.reserveTokens(), new CancelToken());
+                prep, llmClient, model, settings.getReserveTokens(), new CancelToken());
         sessionManager.appendCompaction(
-                res.summary(), res.tokensBefore(), res.retainedTail(), res.readFiles(), res.modifiedFiles());
+                res.getSummary(),
+                res.getTokensBefore(),
+                res.getRetainedTail(),
+                res.getReadFiles(),
+                res.getModifiedFiles());
         agent.replaceMessages(sessionManager.buildContextMessages());
-        agent.emit(AgentEvent.info(AgentEvent.Type.COMPACTION_DONE,
-                "tokensBefore=" + res.tokensBefore() + ", retainedTail=" + res.retainedTail().size()
-                        + ", readFiles=" + res.readFiles() + ", modifiedFiles=" + res.modifiedFiles()));
+        agent.emit(AgentEvent.info(
+                AgentEvent.Type.COMPACTION_DONE,
+                "tokensBefore=" + res.getTokensBefore()
+                        + ", retainedTail=" + res.getRetainedTail().size()
+                        + ", readFiles=" + res.getReadFiles()
+                        + ", modifiedFiles=" + res.getModifiedFiles()));
     }
 
+    /** 打印当前会话树的所有节点与活跃叶子标记。 */
     private static void printTree(TreeSessionManager sessionManager) {
         System.out.println("--- Session Tree (activeLeaf=" + sessionManager.getActiveLeafId() + ") ---");
         for (SessionEntry e : sessionManager.getAllEntries()) {
@@ -277,54 +360,73 @@ public class PiCliApp {
     }
 
     private static String preview(String text) {
-        if (text == null) return "";
+        if (text == null) {
+            return "";
+        }
         String oneLine = text.replace("\n", " ");
-        return oneLine.length() > 50 ? oneLine.substring(0, 50) + "..." : oneLine;
+        return oneLine.length() > TREE_PREVIEW_MAX_LEN
+                ? oneLine.substring(0, TREE_PREVIEW_MAX_LEN) + "..."
+                : oneLine;
     }
 
-    /** Offline scripted demo: proves Tool Loop + Error Self-Correction + Compaction + Tree Session work end-to-end. */
+    /** 离线脚本演示模式：无需 API Key，完整演示工具报错自纠错、上下文压缩与树形会话。 */
     private static void runOfflineDemo() throws Exception {
         System.out.println("=== Pi Java Core Runtime — Offline Demo ===");
-        AtomicInteger callSeq = new AtomicInteger(0);
-        LlmClient scriptedLlm = (req, onDelta, cancelToken) -> {
-            // Compaction summarization call
-            if (req.disableCache()) {
-                return AgentMessage.assistant(
-                        "## Goal\nInspect pom.xml.\n## Progress\n### Done\n- [x] Read pom.xml",
-                        List.of(), AgentMessage.StopReason.STOP, null);
-            }
-            int n = callSeq.incrementAndGet();
-            if (n == 1) {
-                // Intentionally omit 'path' to demonstrate parameter validation + self-correction!
-                return AgentMessage.assistant(
-                        "我先读取 pom.xml 看看项目配置。",
-                        List.of(new AgentMessage.ToolCall("tc-1", "read_file", Map.of())),
-                        AgentMessage.StopReason.TOOL_USE,
-                        new AgentMessage.Usage(100, 30, 0, 0, 130));
-            }
-            if (n == 2) {
-                // Model observes ERROR and self-corrects with valid path!
-                return AgentMessage.assistant(
-                        "参数缺了 path，我补上 pom.xml 重试。",
-                        List.of(new AgentMessage.ToolCall("tc-2", "read_file", Map.of("path", "pom.xml"))),
-                        AgentMessage.StopReason.TOOL_USE,
-                        new AgentMessage.Usage(200, 40, 100, 0, 340));
-            }
-            String answer = "已读完 pom.xml：这是基于 Java 21 的 pi-java-runtime 工程，仅依赖 Jackson 和 JUnit 5。";
-            if (onDelta != null) {
-                for (String ch : answer.split("")) {
-                    onDelta.accept(ch);
+        final AtomicInteger callSeq = new AtomicInteger(0);
+        LlmClient scriptedLlm = new LlmClient() {
+            @Override
+            public AgentMessage stream(LlmRequest req, Consumer<String> onDelta, CancelToken cancelToken) {
+                // 压缩摘要请求（disableCache == true）
+                if (req.isDisableCache()) {
+                    return AgentMessage.assistant(
+                            "## Goal\nInspect pom.xml.\n## Progress\n### Done\n- [x] Read pom.xml",
+                            Collections.<AgentMessage.ToolCall>emptyList(),
+                            AgentMessage.StopReason.STOP,
+                            null);
                 }
+                int n = callSeq.incrementAndGet();
+                if (n == 1) {
+                    // 故意漏传 'path' 参数，演示 ToolRegistry 校验失败回灌给模型自纠错
+                    return AgentMessage.assistant(
+                            "我先读取 pom.xml 看看项目配置。",
+                            Collections.singletonList(new AgentMessage.ToolCall(
+                                    "tc-1", "read_file", Collections.<String, Object>emptyMap())),
+                            AgentMessage.StopReason.TOOL_USE,
+                            new AgentMessage.Usage(100, 30, 0, 0, 130));
+                }
+                if (n == 2) {
+                    // 模型观察到 ERROR 后补全参数重试
+                    return AgentMessage.assistant(
+                            "参数缺了 path，我补上 pom.xml 重试。",
+                            Collections.singletonList(new AgentMessage.ToolCall(
+                                    "tc-2", "read_file", Collections.<String, Object>singletonMap("path", "pom.xml"))),
+                            AgentMessage.StopReason.TOOL_USE,
+                            new AgentMessage.Usage(200, 40, 100, 0, 340));
+                }
+                String answer = "已读完 pom.xml：这是基于 Java 的 pi-java-runtime 工程，仅依赖 Jackson 和 JUnit 5。";
+                if (onDelta != null) {
+                    for (int i = 0; i < answer.length(); i++) {
+                        onDelta.accept(String.valueOf(answer.charAt(i)));
+                    }
+                }
+                return AgentMessage.assistant(
+                        answer,
+                        Collections.<AgentMessage.ToolCall>emptyList(),
+                        AgentMessage.StopReason.STOP,
+                        new AgentMessage.Usage(400, 50, 200, 0, 650));
             }
-            return AgentMessage.assistant(answer, List.of(), AgentMessage.StopReason.STOP,
-                    new AgentMessage.Usage(400, 50, 200, 0, 650));
         };
 
-        Path workspace = Path.of(System.getProperty("user.dir"));
+        Path workspace = Paths.get(System.getProperty("user.dir"));
         ToolRegistry tools = BuiltInTools.createDefault(workspace);
-        TreeSessionManager sessionManager = new TreeSessionManager(null); // in-memory for demo
+        final TreeSessionManager sessionManager = new TreeSessionManager(null);
         Agent agent = new Agent(scriptedLlm, tools, "demo-model", DEFAULT_SYSTEM_PROMPT);
-        agent.subscribe(ev -> handleEvent(ev, sessionManager));
+        agent.subscribe(new Consumer<AgentEvent>() {
+            @Override
+            public void accept(AgentEvent ev) {
+                handleEvent(ev, sessionManager);
+            }
+        });
 
         System.out.println("User: 帮我看看这个项目的 pom.xml\n");
         agent.prompt("帮我看看这个项目的 pom.xml");
@@ -335,6 +437,7 @@ public class PiCliApp {
         printTree(sessionManager);
     }
 
+    /** 打印当前内置模型目录，并以 '*' 标出正在使用的模型。 */
     private static void printModels(ModelRegistry registry, String activeQualifiedId) {
         System.out.println("\n=== Built-in Model Catalog ===");
         for (ModelSpec spec : registry.listModels()) {
@@ -342,23 +445,29 @@ public class PiCliApp {
             System.out.printf("%s %-38s [%-20s] ctx=%-8d env=%s%n",
                     marker,
                     spec.qualifiedId(),
-                    spec.protocol(),
-                    spec.contextWindow(),
-                    spec.apiKeyEnvVar().isBlank() ? "(none)" : spec.apiKeyEnvVar());
+                    spec.getProtocol(),
+                    Integer.valueOf(spec.getContextWindow()),
+                    spec.getApiKeyEnvVar().trim().isEmpty() ? "(none)" : spec.getApiKeyEnvVar());
         }
     }
 
+    /** 解析项目根目录的 .env 配置文件（支持 # 注释与单/双引号值）。 */
     private static Map<String, String> loadDotEnv(Path path) {
-        Map<String, String> map = new LinkedHashMap<>();
+        Map<String, String> map = new LinkedHashMap<String, String>();
         if (!Files.isRegularFile(path)) {
             return map;
         }
         try {
-            for (String rawLine : Files.readAllLines(path, StandardCharsets.UTF_8)) {
+            List<String> lines = Files.readAllLines(path, StandardCharsets.UTF_8);
+            for (String rawLine : lines) {
                 String line = rawLine.trim();
-                if (line.isEmpty() || line.startsWith("#")) continue;
+                if (line.isEmpty() || line.startsWith("#")) {
+                    continue;
+                }
                 int eq = line.indexOf('=');
-                if (eq <= 0) continue;
+                if (eq <= 0) {
+                    continue;
+                }
                 String k = line.substring(0, eq).trim();
                 String v = line.substring(eq + 1).trim();
                 if ((v.startsWith("\"") && v.endsWith("\"")) || (v.startsWith("'") && v.endsWith("'"))) {
@@ -367,14 +476,18 @@ public class PiCliApp {
                 map.put(k, v);
             }
         } catch (Exception ignored) {
+            // 读取 .env 失败时回退到系统环境变量与默认值
         }
         return map;
     }
 
+    /** 按「系统环境变量 > .env 文件 > 代码默认值」顺序读取配置值。 */
     private static String configValue(Map<String, String> dotEnv, String key, String fallback) {
         String env = System.getenv(key);
-        if (env != null && !env.isBlank()) return env;
+        if (env != null && !env.trim().isEmpty()) {
+            return env;
+        }
         String fileVal = dotEnv.get(key);
-        return (fileVal != null && !fileVal.isBlank()) ? fileVal : fallback;
+        return (fileVal != null && !fileVal.trim().isEmpty()) ? fileVal : fallback;
     }
 }

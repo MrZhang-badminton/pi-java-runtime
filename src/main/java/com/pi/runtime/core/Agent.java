@@ -7,6 +7,7 @@ import com.pi.runtime.model.CancelToken;
 import com.pi.runtime.tool.ToolRegistry;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -15,28 +16,64 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 /**
- * Stateful Agent facade mirroring packages/agent/src/agent.ts.
- * Manages conversation messages, steering/follow-up queues, Abort/CancelToken, and event subscribers.
+ * 有状态 Agent 门面类（对应 Pi 原版 packages/agent/src/agent.ts）。
+ *
+ * 【学习重点】
+ * 负责维护单会话上下文消息列表、steering（中途插话）队列、followUp（排队续跑）队列、
+ * 运行态互斥保护、CancelToken 生命周期以及事件订阅分发，并把真正的多轮执行委托给 {@link AgentLoop}。
+ *
+ * @author pi-java-runtime
  */
 public class Agent {
+
+    /** 默认单次 prompt 允许的最大 LLM 调用步数 */
+    private static final int DEFAULT_MAX_STEPS = 20;
+    /** 默认单次回复最大 Token 数 */
+    private static final int DEFAULT_MAX_TOKENS_PER_CALL = 4096;
+    /** 默认死循环熔断阈值（相同工具+参数连续重复次数） */
+    private static final int DEFAULT_MAX_IDENTICAL_TOOL_CALLS = 3;
+
     private final AgentLoop loop;
+    /** 使用 volatile 保证 CLI 主线程通过 /model 切换模型后，工作线程立即可见 */
     private volatile String model;
     private final String systemPrompt;
     private final int maxSteps;
     private final int maxTokensPerCall;
 
-    private final List<AgentMessage> messages = new ArrayList<>();
-    private final Queue<AgentMessage> steeringQueue = new ConcurrentLinkedQueue<>();
-    private final Queue<AgentMessage> followUpQueue = new ConcurrentLinkedQueue<>();
-    private final List<Consumer<AgentEvent>> listeners = new CopyOnWriteArrayList<>();
+    /** 当前活跃分支的完整上下文消息 */
+    private final List<AgentMessage> messages = new ArrayList<AgentMessage>();
+    /** 中途插话队列：Agent 运行期间可并发入队，内层循环每轮优先消费 */
+    private final Queue<AgentMessage> steeringQueue = new ConcurrentLinkedQueue<AgentMessage>();
+    /** 排队续跑队列：仅当内层循环准备结束时，由外层循环捞出续跑 */
+    private final Queue<AgentMessage> followUpQueue = new ConcurrentLinkedQueue<AgentMessage>();
+    /** 事件订阅者列表：使用 CopyOnWriteArrayList 保证遍历发射事件时线程安全 */
+    private final List<Consumer<AgentEvent>> listeners = new CopyOnWriteArrayList<Consumer<AgentEvent>>();
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private volatile CancelToken activeCancelToken;
 
+    /**
+     * 使用默认步数与 Token 上限构造 Agent。
+     *
+     * @param llmClient    大模型流式客户端
+     * @param toolRegistry 工具注册表
+     * @param model        初始模型标识
+     * @param systemPrompt 系统提示词
+     */
     public Agent(LlmClient llmClient, ToolRegistry toolRegistry, String model, String systemPrompt) {
-        this(llmClient, toolRegistry, model, systemPrompt, 20, 4096);
+        this(llmClient, toolRegistry, model, systemPrompt, DEFAULT_MAX_STEPS, DEFAULT_MAX_TOKENS_PER_CALL);
     }
 
+    /**
+     * 构造可自定义步数与单次输出上限的 Agent。
+     *
+     * @param llmClient        大模型流式客户端
+     * @param toolRegistry     工具注册表
+     * @param model            初始模型标识
+     * @param systemPrompt     系统提示词
+     * @param maxSteps         最大循环步数
+     * @param maxTokensPerCall 单次 LLM 调用最大输出 token 数
+     */
     public Agent(
             LlmClient llmClient,
             ToolRegistry toolRegistry,
@@ -52,15 +89,38 @@ public class Agent {
         this.maxTokensPerCall = maxTokensPerCall;
     }
 
-    public Runnable subscribe(Consumer<AgentEvent> listener) {
+    /**
+     * 订阅 Agent 运行期间发射的所有标准事件。
+     *
+     * @param listener 事件消费回调
+     * @return 取消订阅的 Runnable 句柄
+     */
+    public Runnable subscribe(final Consumer<AgentEvent> listener) {
         listeners.add(listener);
-        return () -> listeners.remove(listener);
+        return new Runnable() {
+            @Override
+            public void run() {
+                listeners.remove(listener);
+            }
+        };
     }
 
+    /**
+     * 发起一次单条文本对话请求（阻塞直到本轮及所有排队 follow-up 完成或被打断）。
+     *
+     * @param userText 用户输入文本
+     * @return 本次运行期间新产生的所有消息列表
+     */
     public List<AgentMessage> prompt(String userText) {
-        return prompt(List.of(AgentMessage.user(userText)));
+        return prompt(Collections.singletonList(AgentMessage.user(userText)));
     }
 
+    /**
+     * 发起一次多消息输入请求，通过 CAS 保证同一时刻只有一个 prompt 在运行。
+     *
+     * @param inputMessages 输入消息列表
+     * @return 本次运行期间新产生的所有消息列表
+     */
     public List<AgentMessage> prompt(List<AgentMessage> inputMessages) {
         if (!running.compareAndSet(false, true)) {
             throw new IllegalStateException(
@@ -74,7 +134,7 @@ public class Agent {
                     systemPrompt,
                     maxSteps,
                     maxTokensPerCall,
-                    3,
+                    DEFAULT_MAX_IDENTICAL_TOOL_CALLS,
                     () -> drainQueue(steeringQueue),
                     () -> drainQueue(followUpQueue)
             );
@@ -85,17 +145,27 @@ public class Agent {
         }
     }
 
-    /** Mid-run steering message: injected immediately before the next inner-loop LLM call. */
+    /**
+     * 注入中途纠偏消息：会在下一轮内层循环调用 LLM 之前立即追加到上下文。
+     *
+     * @param text 纠偏指令文本
+     */
     public void steer(String text) {
         steeringQueue.add(AgentMessage.user(text));
     }
 
-    /** Queued follow-up message: executed by outer loop only after current turn finishes. */
+    /**
+     * 加入排队续跑消息：等当前任务彻底收工后，由外层循环自动拉起继续执行。
+     *
+     * @param text 后续任务文本
+     */
     public void followUp(String text) {
         followUpQueue.add(AgentMessage.user(text));
     }
 
-    /** Cooperative cancellation of the active run (aborts HTTP stream + running subprocesses). */
+    /**
+     * 协作式打断当前运行中的任务（级联关闭 HTTP 流并强杀正在运行的子进程）。
+     */
     public void abort() {
         CancelToken token = this.activeCancelToken;
         if (token != null) {
@@ -107,8 +177,13 @@ public class Agent {
         return model;
     }
 
+    /**
+     * 动态切换当前使用的模型（下一次 prompt 时生效）。
+     *
+     * @param newModel 新的模型标识（如 "anthropic/claude-sonnet-4-20250514"）
+     */
     public void setModel(String newModel) {
-        if (newModel == null || newModel.isBlank()) {
+        if (newModel == null || newModel.trim().isEmpty()) {
             throw new IllegalArgumentException("Model must not be blank");
         }
         this.model = newModel.trim();
@@ -118,29 +193,48 @@ public class Agent {
         return running.get();
     }
 
+    /**
+     * 返回当前上下文消息的只读快照，防止外部直接修改内部列表。
+     *
+     * @return 不可变消息列表副本
+     */
     public List<AgentMessage> getMessages() {
-        return List.copyOf(messages);
+        return Collections.unmodifiableList(new ArrayList<AgentMessage>(messages));
     }
 
+    /**
+     * 整体替换上下文消息（用于启动恢复会话、手动/自动压缩后刷新上下文，或分支切换）。
+     *
+     * @param newMessages 新的上下文消息列表
+     */
     public void replaceMessages(List<AgentMessage> newMessages) {
         if (running.get()) {
             throw new IllegalStateException("Cannot replace messages while agent is running");
         }
         messages.clear();
-        messages.addAll(newMessages);
+        if (newMessages != null) {
+            messages.addAll(newMessages);
+        }
     }
 
+    /**
+     * 向所有订阅者广播一个标准事件（隔离单个监听器异常，避免影响主循环）。
+     *
+     * @param event 事件对象
+     */
     public void emit(AgentEvent event) {
         for (Consumer<AgentEvent> listener : listeners) {
             try {
                 listener.accept(event);
             } catch (Exception ignored) {
+                // 单个 UI/日志订阅者异常不应中断 Agent 主循环
             }
         }
     }
 
+    /** 一次性排空并发队列中的全部消息并返回列表。 */
     private List<AgentMessage> drainQueue(Queue<AgentMessage> queue) {
-        List<AgentMessage> drained = new ArrayList<>();
+        List<AgentMessage> drained = new ArrayList<AgentMessage>();
         AgentMessage m;
         while ((m = queue.poll()) != null) {
             drained.add(m);

@@ -8,6 +8,7 @@ import com.pi.runtime.model.CancelToken;
 import com.pi.runtime.tool.ToolRegistry;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -16,7 +17,7 @@ import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
- * Agent 执行主循环内核（对应 Pi 的 packages/agent/src/agent-loop.ts）。
+ * Agent 执行主循环内核（对应 Pi 原版 packages/agent/src/agent-loop.ts）。
  *
  * 【学习重点：完整保留了 Pi Runtime 的 5 个核心工程机制】
  * 1. 双层循环（Dual Loop）：
@@ -27,21 +28,96 @@ import java.util.function.Supplier;
  * 3. 死循环熔断（Loop Guard）：对 (toolName, 排序后的参数) 计数，相同调用连续重复达到阈值即报错拦截。
  * 4. 协作式取消（CancelToken）：每次调 LLM 与执工具前都检查取消标志，支持随时打断。
  * 5. 事件驱动解耦（emit）：内核只管抛标准事件，完全不关心外层是 CLI、TUI 还是 Web SSE，也不直接写磁盘。
+ *
+ * @author pi-java-runtime
  */
 public class AgentLoop {
-    private static final ObjectMapper MAPPER = new ObjectMapper();
 
-    public record Config(
-            String model,
-            String systemPrompt,
-            int maxSteps,
-            int maxTokensPerCall,
-            int maxIdenticalToolCalls,
-            Supplier<List<AgentMessage>> pollSteering,
-            Supplier<List<AgentMessage>> pollFollowUp
-    ) {
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final int DEFAULT_MAX_STEPS = 20;
+    private static final int DEFAULT_MAX_TOKENS_PER_CALL = 4096;
+    private static final int DEFAULT_MAX_IDENTICAL_TOOL_CALLS = 3;
+
+    /**
+     * 主循环运行期配置对象（不可变）。
+     */
+    public static final class Config {
+        private final String model;
+        private final String systemPrompt;
+        private final int maxSteps;
+        private final int maxTokensPerCall;
+        private final int maxIdenticalToolCalls;
+        private final Supplier<List<AgentMessage>> pollSteering;
+        private final Supplier<List<AgentMessage>> pollFollowUp;
+
+        /**
+         * 构造主循环配置。
+         *
+         * @param model                 模型标识
+         * @param systemPrompt          系统提示词
+         * @param maxSteps              单次 run 最大 LLM 步数上限
+         * @param maxTokensPerCall      单次 LLM 最大输出 token
+         * @param maxIdenticalToolCalls 相同工具+参数连续重复拦截阈值
+         * @param pollSteering          拉取中途插话消息的函数
+         * @param pollFollowUp          拉取排队续跑消息的函数
+         */
+        public Config(
+                String model,
+                String systemPrompt,
+                int maxSteps,
+                int maxTokensPerCall,
+                int maxIdenticalToolCalls,
+                Supplier<List<AgentMessage>> pollSteering,
+                Supplier<List<AgentMessage>> pollFollowUp
+        ) {
+            this.model = model;
+            this.systemPrompt = systemPrompt;
+            this.maxSteps = maxSteps;
+            this.maxTokensPerCall = maxTokensPerCall;
+            this.maxIdenticalToolCalls = maxIdenticalToolCalls;
+            this.pollSteering = pollSteering == null ? Collections::emptyList : pollSteering;
+            this.pollFollowUp = pollFollowUp == null ? Collections::emptyList : pollFollowUp;
+        }
+
+        /** 创建默认配置（20 步上限、4096 maxTokens、相同调用 3 次熔断、无插话队列）。 */
         public static Config defaults(String model, String systemPrompt) {
-            return new Config(model, systemPrompt, 20, 4096, 3, List::of, List::of);
+            return new Config(
+                    model,
+                    systemPrompt,
+                    DEFAULT_MAX_STEPS,
+                    DEFAULT_MAX_TOKENS_PER_CALL,
+                    DEFAULT_MAX_IDENTICAL_TOOL_CALLS,
+                    Collections::emptyList,
+                    Collections::emptyList
+            );
+        }
+
+        public String getModel() {
+            return model;
+        }
+
+        public String getSystemPrompt() {
+            return systemPrompt;
+        }
+
+        public int getMaxSteps() {
+            return maxSteps;
+        }
+
+        public int getMaxTokensPerCall() {
+            return maxTokensPerCall;
+        }
+
+        public int getMaxIdenticalToolCalls() {
+            return maxIdenticalToolCalls;
+        }
+
+        public Supplier<List<AgentMessage>> getPollSteering() {
+            return pollSteering;
+        }
+
+        public Supplier<List<AgentMessage>> getPollFollowUp() {
+            return pollFollowUp;
         }
     }
 
@@ -53,6 +129,16 @@ public class AgentLoop {
         this.toolRegistry = toolRegistry;
     }
 
+    /**
+     * 执行双层主循环，驱动“大模型推理 -> 工具调用 -> 结果回灌 -> 插话/续跑”完整闭环。
+     *
+     * @param contextMessages 当前会话上下文（会被原地追加新消息）
+     * @param promptMessages  本次用户输入消息
+     * @param config          主循环配置
+     * @param cancelToken     协作式取消令牌
+     * @param emit            标准事件发射器
+     * @return 本次 run 期间新产生的所有消息
+     */
     public List<AgentMessage> run(
             List<AgentMessage> contextMessages,
             List<AgentMessage> promptMessages,
@@ -60,7 +146,7 @@ public class AgentLoop {
             CancelToken cancelToken,
             Consumer<AgentEvent> emit
     ) {
-        List<AgentMessage> newMessages = new ArrayList<>();
+        List<AgentMessage> newMessages = new ArrayList<AgentMessage>();
         emit.accept(AgentEvent.simple(AgentEvent.Type.AGENT_START));
         emit.accept(AgentEvent.simple(AgentEvent.Type.TURN_START));
 
@@ -73,8 +159,8 @@ public class AgentLoop {
 
         boolean firstTurn = true;
         int steps = 0;
-        Map<String, Integer> toolCallCounts = new HashMap<>();
-        List<AgentMessage> pendingMessages = new ArrayList<>(config.pollSteering().get());
+        Map<String, Integer> toolCallCounts = new HashMap<String, Integer>(16);
+        List<AgentMessage> pendingMessages = new ArrayList<AgentMessage>(config.getPollSteering().get());
 
         // 外层循环：处理 follow-up 排队消息；只有内层循环准备收工时，才检查外层队列。
         while (true) {
@@ -89,10 +175,10 @@ public class AgentLoop {
                     return newMessages;
                 }
                 // 【安全检查 2】步数预算熔断：防止模型跑飞打穿 Token 费用
-                if (steps >= config.maxSteps()) {
+                if (steps >= config.getMaxSteps()) {
                     AgentMessage limitMsg = AgentMessage.assistant(
-                            "[Loop Guard] Reached maxSteps (" + config.maxSteps() + "). Stopping safely.",
-                            List.of(),
+                            "[Loop Guard] Reached maxSteps (" + config.getMaxSteps() + "). Stopping safely.",
+                            Collections.<AgentMessage.ToolCall>emptyList(),
                             AgentMessage.StopReason.STOP,
                             null);
                     emit.accept(AgentEvent.message(AgentEvent.Type.MESSAGE_START, limitMsg));
@@ -140,14 +226,15 @@ public class AgentLoop {
                 hasMoreToolCalls = false;
 
                 if (!toolCalls.isEmpty()) {
-                    List<AgentMessage> toolResults = new ArrayList<>();
+                    List<AgentMessage> toolResults = new ArrayList<AgentMessage>(toolCalls.size());
                     if (assistantMsg.getStopReason() == AgentMessage.StopReason.LENGTH) {
                         // 【截断保护】输出因达到 max_tokens 被截断时，工具参数可能不完整，绝不执行，直接回灌错误
                         for (AgentMessage.ToolCall tc : toolCalls) {
                             AgentMessage errResult = AgentMessage.toolResult(
-                                    tc.id(),
-                                    tc.name(),
-                                    "ERROR: Model output was truncated (stopReason=length). Tool call skipped to avoid partial arguments.",
+                                    tc.getId(),
+                                    tc.getName(),
+                                    "ERROR: Model output was truncated (stopReason=length). "
+                                            + "Tool call skipped to avoid partial arguments.",
                                     true);
                             toolResults.add(errResult);
                         }
@@ -157,21 +244,26 @@ public class AgentLoop {
                                 break;
                             }
                             String sig = toolSignature(tc);
-                            int count = toolCallCounts.merge(sig, 1, Integer::sum);
+                            Integer prev = toolCallCounts.get(sig);
+                            int count = (prev == null ? 0 : prev.intValue()) + 1;
+                            toolCallCounts.put(sig, Integer.valueOf(count));
 
-                            emit.accept(AgentEvent.tool(AgentEvent.Type.TOOL_EXECUTION_START, tc.id(), tc.name(), sig));
+                            emit.accept(AgentEvent.tool(
+                                    AgentEvent.Type.TOOL_EXECUTION_START, tc.getId(), tc.getName(), sig));
                             AgentMessage result;
-                            if (count >= config.maxIdenticalToolCalls()) {
+                            if (count >= config.getMaxIdenticalToolCalls()) {
                                 result = AgentMessage.toolResult(
-                                        tc.id(),
-                                        tc.name(),
-                                        "ERROR: Loop guard triggered — identical call '" + tc.name()
-                                                + "' repeated " + count + " times. Try a different approach or summarize blockers.",
+                                        tc.getId(),
+                                        tc.getName(),
+                                        "ERROR: Loop guard triggered — identical call '" + tc.getName()
+                                                + "' repeated " + count
+                                                + " times. Try a different approach or summarize blockers.",
                                         true);
                             } else {
                                 result = toolRegistry.executeSafely(tc, cancelToken);
                             }
-                            emit.accept(AgentEvent.tool(AgentEvent.Type.TOOL_EXECUTION_END, tc.id(), tc.name(), result.getText()));
+                            emit.accept(AgentEvent.tool(
+                                    AgentEvent.Type.TOOL_EXECUTION_END, tc.getId(), tc.getName(), result.getText()));
                             toolResults.add(result);
                         }
                     }
@@ -188,11 +280,11 @@ public class AgentLoop {
                 emit.accept(AgentEvent.simple(AgentEvent.Type.TURN_END));
 
                 // 每步 Model Turn 结束都检查一次 steering 队列：用户中途插话会立刻触发下一轮内层循环
-                pendingMessages.addAll(config.pollSteering().get());
+                pendingMessages.addAll(config.getPollSteering().get());
             }
 
             // 内层循环收工后，才检查外层 follow-up 队列；有排队任务则继续跑下一轮
-            List<AgentMessage> followUps = config.pollFollowUp().get();
+            List<AgentMessage> followUps = config.getPollFollowUp().get();
             if (!followUps.isEmpty()) {
                 pendingMessages.addAll(followUps);
                 continue;
@@ -204,6 +296,7 @@ public class AgentLoop {
         return newMessages;
     }
 
+    /** 构造统一 LlmRequest 并发起一次流式调用，实时发射 MESSAGE_START / MESSAGE_UPDATE / MESSAGE_END。 */
     private AgentMessage streamAssistantResponse(
             List<AgentMessage> contextMessages,
             Config config,
@@ -211,26 +304,30 @@ public class AgentLoop {
             Consumer<AgentEvent> emit
     ) {
         LlmClient.LlmRequest req = new LlmClient.LlmRequest(
-                config.model(),
-                config.systemPrompt(),
-                List.copyOf(contextMessages),
+                config.getModel(),
+                config.getSystemPrompt(),
+                new ArrayList<AgentMessage>(contextMessages),
                 toolRegistry.specs(),
-                config.maxTokensPerCall(),
+                config.getMaxTokensPerCall(),
                 false
         );
 
         emit.accept(AgentEvent.simple(AgentEvent.Type.MESSAGE_START));
-        AgentMessage response = llmClient.stream(req, delta -> emit.accept(AgentEvent.delta(delta)), cancelToken);
+        AgentMessage response = llmClient.stream(
+                req, delta -> emit.accept(AgentEvent.delta(delta)), cancelToken);
         emit.accept(AgentEvent.message(AgentEvent.Type.MESSAGE_END, response));
         return response;
     }
 
+    /** 对工具名与按键排序后的参数 JSON 生成规范签名，用于死循环重复检测。 */
     private String toolSignature(AgentMessage.ToolCall tc) {
         try {
-            Map<String, Object> sorted = tc.arguments() == null ? Map.of() : new TreeMap<>(tc.arguments());
-            return tc.name() + ":" + MAPPER.writeValueAsString(sorted);
+            Map<String, Object> sorted = tc.getArguments() == null
+                    ? Collections.<String, Object>emptyMap()
+                    : new TreeMap<String, Object>(tc.getArguments());
+            return tc.getName() + ":" + MAPPER.writeValueAsString(sorted);
         } catch (Exception e) {
-            return tc.name() + ":" + String.valueOf(tc.arguments());
+            return tc.getName() + ":" + String.valueOf(tc.getArguments());
         }
     }
 }

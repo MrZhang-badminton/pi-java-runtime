@@ -7,6 +7,8 @@ import com.pi.runtime.model.AgentMessage;
 import com.pi.runtime.model.CancelToken;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.URI;
@@ -16,6 +18,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -23,14 +26,26 @@ import java.util.TreeMap;
 import java.util.function.Consumer;
 
 /**
- * Native Anthropic Messages API (/v1/messages) SSE streaming adapter
- * (mirrors Pi's packages/ai/src/api/anthropic-messages.ts).
- * Supports streaming text, tool_use/tool_result blocks, prompt caching (respecting disableCache),
- * and full cache_read / cache_creation token usage reporting.
+ * Anthropic 原生 Messages API（/v1/messages）SSE 流式适配器
+ * （对应 Pi 原版 packages/ai/src/api/anthropic-messages.ts）。
+ *
+ * 【学习重点：Anthropic 协议与 OpenAI 的 4 个核心差异】
+ * 1. 鉴权头不同：使用 "x-api-key" + "anthropic-version"，而非 Bearer Token；
+ * 2. 严格交替角色：messages 必须严格 user / assistant 交替，连续多条 TOOL_RESULT 必须合并为同一条 user 消息内的多个 tool_result block；
+ * 3. Prompt Caching：支持在 system 块和最后一个 tool 定义上打 cache_control={"type":"ephemeral"}，
+ *    当 ContextCompactor 传入 disableCache=true 时关闭缓存写入，避免一次性摘要污染主会话缓存；
+ * 4. Token 统计分两次给：input_tokens / cache_* 在流开头的 message_start 中给，output_tokens 在流末尾的 message_delta 中给。
+ *
+ * @author pi-java-runtime
  */
 public class AnthropicMessagesAdapter implements ProviderAdapter {
+
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final String ANTHROPIC_VERSION = "2023-06-01";
+    private static final int HTTP_ERROR_THRESHOLD = 400;
+    private static final String SSE_DATA_PREFIX = "data:";
+    private static final String SSE_DONE_MARKER = "[DONE]";
+    private static final int READ_BUFFER_SIZE = 4096;
 
     private final HttpClient httpClient;
 
@@ -45,6 +60,9 @@ public class AnthropicMessagesAdapter implements ProviderAdapter {
         return ApiProtocol.ANTHROPIC_MESSAGES;
     }
 
+    /**
+     * 向 Anthropic /v1/messages 发起流式请求并解析 SSE 事件流。
+     */
     @Override
     public AgentMessage stream(
             ModelSpec model,
@@ -61,33 +79,33 @@ public class AnthropicMessagesAdapter implements ProviderAdapter {
             Map<String, Object> body = buildRequestBody(model, request);
             String jsonBody = MAPPER.writeValueAsString(body);
 
-            String endpoint = normalizeMessagesEndpoint(model.baseUrl());
+            String endpoint = normalizeMessagesEndpoint(model.getBaseUrl());
             HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
                     .uri(URI.create(endpoint))
                     .timeout(Duration.ofMinutes(3))
                     .header("Content-Type", "application/json")
                     .header("anthropic-version", ANTHROPIC_VERSION)
                     .POST(HttpRequest.BodyPublishers.ofString(jsonBody, StandardCharsets.UTF_8));
-            if (apiKey != null && !apiKey.isBlank()) {
+            if (apiKey != null && !apiKey.trim().isEmpty()) {
                 reqBuilder.header("x-api-key", apiKey);
             }
 
             HttpResponse<InputStream> response = httpClient.send(
                     reqBuilder.build(), HttpResponse.BodyHandlers.ofInputStream());
 
-            if (response.statusCode() >= 400) {
-                String errBody = new String(response.body().readAllBytes(), StandardCharsets.UTF_8);
+            if (response.statusCode() >= HTTP_ERROR_THRESHOLD) {
+                String errBody = readStreamAsUtf8(response.body());
                 return AgentMessage.assistantError(
                         AgentMessage.StopReason.ERROR,
                         "HTTP " + response.statusCode() + ": " + errBody);
             }
 
-            InputStream stream = response.body();
+            final InputStream stream = response.body();
             if (cancelToken != null) {
-                cancelToken.onCancel(() -> {
-                    try {
-                        stream.close();
-                    } catch (Exception ignored) {
+                cancelToken.onCancel(new Runnable() {
+                    @Override
+                    public void run() {
+                        closeQuietly(stream);
                     }
                 });
             }
@@ -101,6 +119,7 @@ public class AnthropicMessagesAdapter implements ProviderAdapter {
         }
     }
 
+    /** 规范化 Anthropic 接口地址，兼容传根域名、带 /v1 或已完整带 /v1/messages 三种写法。 */
     static String normalizeMessagesEndpoint(String baseUrl) {
         String trimmed = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
         if (trimmed.endsWith("/v1/messages")) {
@@ -112,40 +131,53 @@ public class AnthropicMessagesAdapter implements ProviderAdapter {
         return trimmed + "/v1/messages";
     }
 
+    /**
+     * 构建 Anthropic /v1/messages 请求体。
+     * 注意：max_tokens 在 Anthropic 协议里是必填字段；cache_control 由模型能力与 request.isDisableCache() 共同决定。
+     *
+     * @param model   模型元数据
+     * @param request 统一请求对象
+     * @return 请求体 Map
+     */
     Map<String, Object> buildRequestBody(ModelSpec model, LlmClient.LlmRequest request) {
-        Map<String, Object> body = new LinkedHashMap<>();
-        body.put("model", model.id());
-        int maxTokens = request.maxTokens() > 0
-                ? Math.min(request.maxTokens(), model.maxOutputTokens())
-                : model.maxOutputTokens();
-        body.put("max_tokens", maxTokens);
-        body.put("stream", true);
+        Map<String, Object> body = new LinkedHashMap<String, Object>(8);
+        body.put("model", model.getId());
+        int maxTokens = request.getMaxTokens() > 0
+                ? Math.min(request.getMaxTokens(), model.getMaxOutputTokens())
+                : model.getMaxOutputTokens();
+        body.put("max_tokens", Integer.valueOf(maxTokens));
+        body.put("stream", Boolean.TRUE);
 
-        boolean enableCache = model.supportsCacheControl() && !request.disableCache();
+        // 只有模型支持缓存且调用方未禁用缓存（如普通对话轮）时才打 ephemeral 缓存断点
+        boolean enableCache = model.isSupportsCacheControl() && !request.isDisableCache();
 
-        if (request.systemPrompt() != null && !request.systemPrompt().isBlank()) {
-            Map<String, Object> sysBlock = new LinkedHashMap<>();
+        // Anthropic 把 system prompt 放在顶层 system 字段，而非 messages[0]
+        if (request.getSystemPrompt() != null && !request.getSystemPrompt().trim().isEmpty()) {
+            Map<String, Object> sysBlock = new LinkedHashMap<String, Object>(4);
             sysBlock.put("type", "text");
-            sysBlock.put("text", request.systemPrompt());
+            sysBlock.put("text", request.getSystemPrompt());
             if (enableCache) {
-                sysBlock.put("cache_control", Map.of("type", "ephemeral"));
+                sysBlock.put("cache_control", Collections.<String, Object>singletonMap("type", "ephemeral"));
             }
-            body.put("system", List.of(sysBlock));
+            body.put("system", Collections.singletonList(sysBlock));
         }
 
-        List<Map<String, Object>> apiMessages = convertMessages(request.messages());
+        List<Map<String, Object>> apiMessages = convertMessages(request.getMessages());
         body.put("messages", apiMessages);
 
-        if (request.tools() != null && !request.tools().isEmpty()) {
-            List<Map<String, Object>> tools = new ArrayList<>();
-            for (int i = 0; i < request.tools().size(); i++) {
-                LlmClient.ToolSpec spec = request.tools().get(i);
-                Map<String, Object> toolObj = new LinkedHashMap<>();
-                toolObj.put("name", spec.name());
-                toolObj.put("description", spec.description());
-                toolObj.put("input_schema", spec.parametersSchema());
-                if (enableCache && i == request.tools().size() - 1) {
-                    toolObj.put("cache_control", Map.of("type", "ephemeral"));
+        // Anthropic 工具参数字段名为 input_schema（OpenAI 叫 parameters）
+        if (!request.getTools().isEmpty()) {
+            int toolCount = request.getTools().size();
+            List<Map<String, Object>> tools = new ArrayList<Map<String, Object>>(toolCount);
+            for (int i = 0; i < toolCount; i++) {
+                LlmClient.ToolSpec spec = request.getTools().get(i);
+                Map<String, Object> toolObj = new LinkedHashMap<String, Object>(4);
+                toolObj.put("name", spec.getName());
+                toolObj.put("description", spec.getDescription());
+                toolObj.put("input_schema", spec.getParametersSchema());
+                // 在最后一个工具上打缓存断点，即可把整段工具定义纳入 Prompt Cache
+                if (enableCache && i == toolCount - 1) {
+                    toolObj.put("cache_control", Collections.<String, Object>singletonMap("type", "ephemeral"));
                 }
                 tools.add(toolObj);
             }
@@ -155,75 +187,105 @@ public class AnthropicMessagesAdapter implements ProviderAdapter {
     }
 
     /**
-     * Converts unified AgentMessages into Anthropic's strict alternating user/assistant messages.
-     * Consecutive TOOL_RESULT messages are merged into a single user message with tool_result blocks.
+     * 将内部消息列表转换为 Anthropic 要求的严格交替 user/assistant 消息序列。
+     * 关键：一轮内产生的多条 TOOL_RESULT 会被自动合并进同一条 user 消息的 content 数组中。
      */
     private List<Map<String, Object>> convertMessages(List<AgentMessage> messages) {
-        List<Map<String, Object>> result = new ArrayList<>();
+        List<Map<String, Object>> result = new ArrayList<Map<String, Object>>(messages.size());
         for (AgentMessage msg : messages) {
             switch (msg.getRole()) {
-                case USER -> appendUserBlock(result, Map.of("type", "text", "text", msg.getText() == null ? "" : msg.getText()));
-                case COMPACTION_SUMMARY -> appendUserBlock(result, Map.of(
-                        "type", "text",
-                        "text", "[Conversation Summary Checkpoint]\n" + (msg.getText() == null ? "" : msg.getText())
-                ));
-                case TOOL_RESULT -> {
-                    Map<String, Object> block = new LinkedHashMap<>();
+                case USER: {
+                    Map<String, Object> block = new LinkedHashMap<String, Object>(2);
+                    block.put("type", "text");
+                    block.put("text", msg.getText() == null ? "" : msg.getText());
+                    appendUserBlock(result, block);
+                    break;
+                }
+                case COMPACTION_SUMMARY: {
+                    Map<String, Object> block = new LinkedHashMap<String, Object>(2);
+                    block.put("type", "text");
+                    block.put("text", "[Conversation Summary Checkpoint]\n" + (msg.getText() == null ? "" : msg.getText()));
+                    appendUserBlock(result, block);
+                    break;
+                }
+                case TOOL_RESULT: {
+                    Map<String, Object> block = new LinkedHashMap<String, Object>(4);
                     block.put("type", "tool_result");
                     block.put("tool_use_id", msg.getToolCallId());
                     block.put("content", msg.getText() == null ? "" : msg.getText());
                     if (msg.isError()) {
-                        block.put("is_error", true);
+                        block.put("is_error", Boolean.TRUE);
                     }
                     appendUserBlock(result, block);
+                    break;
                 }
-                case ASSISTANT -> {
-                    List<Map<String, Object>> blocks = new ArrayList<>();
+                case ASSISTANT: {
+                    List<Map<String, Object>> blocks = new ArrayList<Map<String, Object>>();
                     if (msg.getText() != null && !msg.getText().isEmpty()) {
-                        blocks.add(Map.of("type", "text", "text", msg.getText()));
+                        Map<String, Object> textBlock = new LinkedHashMap<String, Object>(2);
+                        textBlock.put("type", "text");
+                        textBlock.put("text", msg.getText());
+                        blocks.add(textBlock);
                     }
                     for (AgentMessage.ToolCall tc : msg.getToolCalls()) {
-                        Map<String, Object> toolUse = new LinkedHashMap<>();
+                        Map<String, Object> toolUse = new LinkedHashMap<String, Object>(4);
                         toolUse.put("type", "tool_use");
-                        toolUse.put("id", tc.id());
-                        toolUse.put("name", tc.name());
-                        toolUse.put("input", tc.arguments() == null ? Map.of() : tc.arguments());
+                        toolUse.put("id", tc.getId());
+                        toolUse.put("name", tc.getName());
+                        toolUse.put("input", tc.getArguments() == null ? Collections.<String, Object>emptyMap() : tc.getArguments());
                         blocks.add(toolUse);
                     }
                     if (!blocks.isEmpty()) {
-                        Map<String, Object> assistantMsg = new LinkedHashMap<>();
+                        Map<String, Object> assistantMsg = new LinkedHashMap<String, Object>(2);
                         assistantMsg.put("role", "assistant");
                         assistantMsg.put("content", blocks);
                         result.add(assistantMsg);
                     }
+                    break;
                 }
+                default:
+                    break;
             }
         }
         return result;
     }
 
+    /**
+     * 向消息列表追加一个 user content block：
+     * 如果上一条已经是 user，则直接合并进它的 content 数组，避免出现连续两条 user 触发 Anthropic 400 报错。
+     */
     @SuppressWarnings("unchecked")
     private void appendUserBlock(List<Map<String, Object>> messages, Map<String, Object> block) {
         if (!messages.isEmpty() && "user".equals(messages.get(messages.size() - 1).get("role"))) {
-            List<Map<String, Object>> existing = (List<Map<String, Object>>) messages.get(messages.size() - 1).get("content");
+            List<Map<String, Object>> existing =
+                    (List<Map<String, Object>>) messages.get(messages.size() - 1).get("content");
             existing.add(block);
         } else {
-            List<Map<String, Object>> blocks = new ArrayList<>();
+            List<Map<String, Object>> blocks = new ArrayList<Map<String, Object>>(2);
             blocks.add(block);
-            Map<String, Object> userMsg = new LinkedHashMap<>();
+            Map<String, Object> userMsg = new LinkedHashMap<String, Object>(2);
             userMsg.put("role", "user");
             userMsg.put("content", blocks);
             messages.add(userMsg);
         }
     }
 
+    /**
+     * 解析 Anthropic SSE 事件流（message_start -> content_block_start/delta/stop -> message_delta -> message_stop）。
+     *
+     * @param stream      HTTP 响应流
+     * @param onTextDelta 文本增量回调
+     * @param cancelToken 取消令牌
+     * @return 完整助手消息
+     * @throws Exception IO 或 JSON 解析异常
+     */
     AgentMessage parseSseStream(
             InputStream stream,
             Consumer<String> onTextDelta,
             CancelToken cancelToken
     ) throws Exception {
         StringBuilder textBuilder = new StringBuilder();
-        Map<Integer, ToolCallAccumulator> toolAccumulators = new TreeMap<>();
+        Map<Integer, ToolCallAccumulator> toolAccumulators = new TreeMap<Integer, ToolCallAccumulator>();
         String stopReasonRaw = null;
         int inputTokens = 0;
         int outputTokens = 0;
@@ -236,76 +298,72 @@ public class AnthropicMessagesAdapter implements ProviderAdapter {
                 if (cancelToken != null && cancelToken.isCancelled()) {
                     return AgentMessage.assistantError(AgentMessage.StopReason.ABORTED, "Stream aborted by user");
                 }
-                if (!line.startsWith("data:")) {
+                if (!line.startsWith(SSE_DATA_PREFIX)) {
                     continue;
                 }
-                String payload = line.substring(5).trim();
-                if (payload.isEmpty() || "[DONE]".equals(payload)) {
+                String payload = line.substring(SSE_DATA_PREFIX.length()).trim();
+                if (payload.isEmpty() || SSE_DONE_MARKER.equals(payload)) {
                     continue;
                 }
 
                 JsonNode root = MAPPER.readTree(payload);
                 String type = root.path("type").asText("");
-                switch (type) {
-                    case "message_start" -> {
-                        JsonNode u = root.path("message").path("usage");
-                        if (u.isObject()) {
-                            inputTokens = u.path("input_tokens").asInt(inputTokens);
-                            cacheReadTokens = u.path("cache_read_input_tokens").asInt(cacheReadTokens);
-                            cacheWriteTokens = u.path("cache_creation_input_tokens").asInt(cacheWriteTokens);
-                        }
+                if ("message_start".equals(type)) {
+                    // 输入侧 Token（含缓存命中/写入）在流开始时一次性下发
+                    JsonNode u = root.path("message").path("usage");
+                    if (u.isObject()) {
+                        inputTokens = u.path("input_tokens").asInt(inputTokens);
+                        cacheReadTokens = u.path("cache_read_input_tokens").asInt(cacheReadTokens);
+                        cacheWriteTokens = u.path("cache_creation_input_tokens").asInt(cacheWriteTokens);
                     }
-                    case "content_block_start" -> {
-                        int idx = root.path("index").asInt(0);
-                        JsonNode cb = root.path("content_block");
-                        if ("tool_use".equals(cb.path("type").asText())) {
-                            ToolCallAccumulator acc = new ToolCallAccumulator();
-                            acc.id = cb.path("id").asText("toolu_" + idx);
-                            acc.name = cb.path("name").asText("");
-                            toolAccumulators.put(idx, acc);
-                        }
+                } else if ("content_block_start".equals(type)) {
+                    // 每个新内容块都有唯一 index；若类型是 tool_use，先记录 id 与 name
+                    int idx = root.path("index").asInt(0);
+                    JsonNode cb = root.path("content_block");
+                    if ("tool_use".equals(cb.path("type").asText())) {
+                        ToolCallAccumulator acc = new ToolCallAccumulator();
+                        acc.id = cb.path("id").asText("toolu_" + idx);
+                        acc.name = cb.path("name").asText("");
+                        toolAccumulators.put(Integer.valueOf(idx), acc);
                     }
-                    case "content_block_delta" -> {
-                        int idx = root.path("index").asInt(0);
-                        JsonNode delta = root.path("delta");
-                        String deltaType = delta.path("type").asText("");
-                        if ("text_delta".equals(deltaType)) {
-                            String deltaText = delta.path("text").asText("");
-                            if (!deltaText.isEmpty()) {
-                                textBuilder.append(deltaText);
-                                if (onTextDelta != null) {
-                                    onTextDelta.accept(deltaText);
-                                }
-                            }
-                        } else if ("input_json_delta".equals(deltaType)) {
-                            ToolCallAccumulator acc = toolAccumulators.get(idx);
-                            if (acc != null) {
-                                acc.argumentsJson.append(delta.path("partial_json").asText(""));
+                } else if ("content_block_delta".equals(type)) {
+                    int idx = root.path("index").asInt(0);
+                    JsonNode delta = root.path("delta");
+                    String deltaType = delta.path("type").asText("");
+                    if ("text_delta".equals(deltaType)) {
+                        String deltaText = delta.path("text").asText("");
+                        if (!deltaText.isEmpty()) {
+                            textBuilder.append(deltaText);
+                            if (onTextDelta != null) {
+                                onTextDelta.accept(deltaText);
                             }
                         }
-                    }
-                    case "message_delta" -> {
-                        JsonNode delta = root.path("delta");
-                        if (delta.hasNonNull("stop_reason")) {
-                            stopReasonRaw = delta.get("stop_reason").asText();
-                        }
-                        JsonNode u = root.path("usage");
-                        if (u.isObject() && u.has("output_tokens")) {
-                            outputTokens = u.path("output_tokens").asInt(outputTokens);
+                    } else if ("input_json_delta".equals(deltaType)) {
+                        // 工具调用的 JSON 参数通过 partial_json 分片流式下发，按 index 拼接
+                        ToolCallAccumulator acc = toolAccumulators.get(Integer.valueOf(idx));
+                        if (acc != null) {
+                            acc.argumentsJson.append(delta.path("partial_json").asText(""));
                         }
                     }
-                    case "error" -> {
-                        String msg = root.path("error").path("message").asText(payload);
-                        return AgentMessage.assistantError(AgentMessage.StopReason.ERROR, "Anthropic error: " + msg);
+                } else if ("message_delta".equals(type)) {
+                    // 流结束前下发最终 stop_reason 与累计 output_tokens
+                    JsonNode delta = root.path("delta");
+                    if (delta.hasNonNull("stop_reason")) {
+                        stopReasonRaw = delta.get("stop_reason").asText();
                     }
-                    default -> {
-                        // content_block_stop, message_stop, ping
+                    JsonNode u = root.path("usage");
+                    if (u.isObject() && u.has("output_tokens")) {
+                        outputTokens = u.path("output_tokens").asInt(outputTokens);
                     }
+                } else if ("error".equals(type)) {
+                    // 流中错误事件（如 overloaded_error）直接包装为 ERROR 返回，交由 RetryPolicy 判断是否重试
+                    String msg = root.path("error").path("message").asText(payload);
+                    return AgentMessage.assistantError(AgentMessage.StopReason.ERROR, "Anthropic error: " + msg);
                 }
             }
         }
 
-        List<AgentMessage.ToolCall> toolCalls = new ArrayList<>();
+        List<AgentMessage.ToolCall> toolCalls = new ArrayList<AgentMessage.ToolCall>(toolAccumulators.size());
         for (ToolCallAccumulator acc : toolAccumulators.values()) {
             Map<String, Object> args = parseArguments(acc.argumentsJson.toString());
             toolCalls.add(new AgentMessage.ToolCall(acc.id, acc.name, args));
@@ -319,17 +377,19 @@ public class AnthropicMessagesAdapter implements ProviderAdapter {
         return AgentMessage.assistant(textBuilder.toString(), toolCalls, stopReason, usage);
     }
 
+    /** 将拼接完成的工具参数 JSON 反序列化为 Map；若因截断导致 JSON 残缺，保留原始文本便于排查。 */
     private static Map<String, Object> parseArguments(String rawJson) {
-        if (rawJson == null || rawJson.isBlank()) {
-            return Map.of();
+        if (rawJson == null || rawJson.trim().isEmpty()) {
+            return Collections.emptyMap();
         }
         try {
-            return MAPPER.readValue(rawJson, new TypeReference<>() {});
+            return MAPPER.readValue(rawJson, new TypeReference<Map<String, Object>>() {});
         } catch (Exception e) {
-            return Map.of("_raw_malformed_json", rawJson);
+            return Collections.<String, Object>singletonMap("_raw_malformed_json", rawJson);
         }
     }
 
+    /** 将 Anthropic stop_reason（max_tokens / tool_use / end_turn）映射为内部统一枚举。 */
     private static AgentMessage.StopReason mapStopReason(String raw, boolean hasToolCalls) {
         if ("max_tokens".equals(raw)) {
             return AgentMessage.StopReason.LENGTH;
@@ -340,9 +400,27 @@ public class AnthropicMessagesAdapter implements ProviderAdapter {
         return AgentMessage.StopReason.STOP;
     }
 
+    private static String readStreamAsUtf8(InputStream in) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buffer = new byte[READ_BUFFER_SIZE];
+        int len;
+        while ((len = in.read(buffer)) != -1) {
+            out.write(buffer, 0, len);
+        }
+        return new String(out.toByteArray(), StandardCharsets.UTF_8);
+    }
+
+    private static void closeQuietly(InputStream stream) {
+        try {
+            stream.close();
+        } catch (IOException ignored) {
+            // 取消阶段关闭流可能抛出已关闭异常，属于预期行为
+        }
+    }
+
     private static final class ToolCallAccumulator {
-        String id;
-        String name;
-        final StringBuilder argumentsJson = new StringBuilder();
+        private String id;
+        private String name;
+        private final StringBuilder argumentsJson = new StringBuilder();
     }
 }

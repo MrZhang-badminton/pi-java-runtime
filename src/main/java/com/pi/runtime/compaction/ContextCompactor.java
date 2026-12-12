@@ -7,13 +7,14 @@ import com.pi.runtime.model.CancelToken;
 import com.pi.runtime.session.SessionEntry;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 /**
- * 上下文自动压缩引擎（对应 Pi 的 packages/agent/src/harness/compaction/compaction.ts）。
+ * 上下文自动压缩引擎（对应 Pi 原版 packages/agent/src/harness/compaction/compaction.ts）。
  *
  * 【学习重点：为什么它比简单的滑动窗口强得多？】
  * 1. 混合 Token 估算：优先用厂商返回的真实 usage.totalTokens，再加上其后新增消息的 chars/4 估算。
@@ -24,78 +25,237 @@ import java.util.Set;
  * 4. 增量滚动压缩：历史上已压缩过时，直接复用上次的 previousSummary + retainedTail，不重扫远古消息。
  * 5. 代码硬提取文件清单：不赌大模型记得住改过哪些文件，靠代码确定性提取 read_file/write_file 路径并硬拼在摘要末尾。
  * 6. 摘要请求禁用缓存写入（disableCache=true）：一次性总结不写 Prompt Cache，省钱且不污染主会话缓存。
+ *
+ * @author pi-java-runtime
  */
-public class ContextCompactor {
+public final class ContextCompactor {
+
     private static final ObjectMapper MAPPER = new ObjectMapper();
-
-    public record Settings(boolean enabled, int reserveTokens, int keepRecentTokens) {
-        public static Settings defaults() {
-            return new Settings(true, 16384, 20000);
-        }
-    }
-
-    public record CutPoint(int firstKeptIndex, int turnStartIndex, boolean isSplitTurn) {}
-
-    public record Preparation(
-            List<AgentMessage> messagesToSummarize,
-            List<AgentMessage> turnPrefixMessages,
-            List<AgentMessage> retainedTail,
-            boolean isSplitTurn,
-            int tokensBefore,
-            String previousSummary,
-            List<String> readFiles,
-            List<String> modifiedFiles
-    ) {}
-
-    public record CompactResult(
-            String summary,
-            int tokensBefore,
-            List<AgentMessage> retainedTail,
-            List<String> readFiles,
-            List<String> modifiedFiles
-    ) {}
+    private static final int DEFAULT_RESERVE_TOKENS = 16384;
+    private static final int DEFAULT_KEEP_RECENT_TOKENS = 20000;
+    private static final double CHARS_PER_TOKEN = 4.0D;
+    private static final int MIN_SUMMARY_TOKENS = 512;
+    private static final double SUMMARY_RESERVE_RATIO = 0.8D;
 
     private static final String SUMMARIZATION_SYSTEM_PROMPT =
             "You are a context summarization assistant. Produce ONLY the structured checkpoint summary. "
                     + "Do NOT continue the conversation.";
 
-    private static final String SUMMARIZATION_PROMPT = """
-            Summarize the conversation above into this EXACT structured format:
-            ## Goal
-            ## Constraints & Preferences
-            ## Progress (Done / In Progress / Blocked)
-            ## Key Decisions
-            ## Next Steps
-            ## Critical Context
-            Preserve exact file paths, function names, and error messages.""";
+    private static final String SUMMARIZATION_PROMPT =
+            "Summarize the conversation above into this EXACT structured format:\n"
+                    + "## Goal\n"
+                    + "## Constraints & Preferences\n"
+                    + "## Progress (Done / In Progress / Blocked)\n"
+                    + "## Key Decisions\n"
+                    + "## Next Steps\n"
+                    + "## Critical Context\n"
+                    + "Preserve exact file paths, function names, and error messages.";
 
-    private static final String UPDATE_SUMMARIZATION_PROMPT = """
-            Update the existing summary inside <previous-summary> with the NEW conversation messages above.
-            Preserve previous decisions/paths, move completed items to Done, and keep the EXACT 6-section format.""";
+    private static final String UPDATE_SUMMARIZATION_PROMPT =
+            "Update the existing summary inside <previous-summary> with the NEW conversation messages above.\n"
+                    + "Preserve previous decisions/paths, move completed items to Done, and keep the EXACT 6-section format.";
 
-    private static final String TURN_PREFIX_PROMPT = """
-            This is the PREFIX of an oversized turn whose recent suffix is kept intact.
-            Summarize concisely so the model understands the retained suffix:
-            ## Original Request
-            ## Early Progress
-            ## Context for Suffix""";
+    private static final String TURN_PREFIX_PROMPT =
+            "This is the PREFIX of an oversized turn whose recent suffix is kept intact.\n"
+                    + "Summarize concisely so the model understands the retained suffix:\n"
+                    + "## Original Request\n"
+                    + "## Early Progress\n"
+                    + "## Context for Suffix";
 
+    private ContextCompactor() {
+    }
+
+    /** 压缩策略参数配置。 */
+    public static final class Settings {
+        private final boolean enabled;
+        private final int reserveTokens;
+        private final int keepRecentTokens;
+
+        public Settings(boolean enabled, int reserveTokens, int keepRecentTokens) {
+            this.enabled = enabled;
+            this.reserveTokens = reserveTokens;
+            this.keepRecentTokens = keepRecentTokens;
+        }
+
+        /** 默认配置：开启压缩、预留 16384 tokens、保留近期 20000 tokens 原文。 */
+        public static Settings defaults() {
+            return new Settings(true, DEFAULT_RESERVE_TOKENS, DEFAULT_KEEP_RECENT_TOKENS);
+        }
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public int getReserveTokens() {
+            return reserveTokens;
+        }
+
+        public int getKeepRecentTokens() {
+            return keepRecentTokens;
+        }
+    }
+
+    /** 切点计算结果。 */
+    public static final class CutPoint {
+        private final int firstKeptIndex;
+        private final int turnStartIndex;
+        private final boolean splitTurn;
+
+        public CutPoint(int firstKeptIndex, int turnStartIndex, boolean splitTurn) {
+            this.firstKeptIndex = firstKeptIndex;
+            this.turnStartIndex = turnStartIndex;
+            this.splitTurn = splitTurn;
+        }
+
+        public int getFirstKeptIndex() {
+            return firstKeptIndex;
+        }
+
+        public int getTurnStartIndex() {
+            return turnStartIndex;
+        }
+
+        public boolean isSplitTurn() {
+            return splitTurn;
+        }
+    }
+
+    /** 压缩准备阶段产出（纯内存确定性计算，尚未调用 LLM）。 */
+    public static final class Preparation {
+        private final List<AgentMessage> messagesToSummarize;
+        private final List<AgentMessage> turnPrefixMessages;
+        private final List<AgentMessage> retainedTail;
+        private final boolean splitTurn;
+        private final int tokensBefore;
+        private final String previousSummary;
+        private final List<String> readFiles;
+        private final List<String> modifiedFiles;
+
+        public Preparation(
+                List<AgentMessage> messagesToSummarize,
+                List<AgentMessage> turnPrefixMessages,
+                List<AgentMessage> retainedTail,
+                boolean splitTurn,
+                int tokensBefore,
+                String previousSummary,
+                List<String> readFiles,
+                List<String> modifiedFiles
+        ) {
+            this.messagesToSummarize = messagesToSummarize;
+            this.turnPrefixMessages = turnPrefixMessages;
+            this.retainedTail = retainedTail;
+            this.splitTurn = splitTurn;
+            this.tokensBefore = tokensBefore;
+            this.previousSummary = previousSummary;
+            this.readFiles = readFiles;
+            this.modifiedFiles = modifiedFiles;
+        }
+
+        public List<AgentMessage> getMessagesToSummarize() {
+            return messagesToSummarize;
+        }
+
+        public List<AgentMessage> getTurnPrefixMessages() {
+            return turnPrefixMessages;
+        }
+
+        public List<AgentMessage> getRetainedTail() {
+            return retainedTail;
+        }
+
+        public boolean isSplitTurn() {
+            return splitTurn;
+        }
+
+        public int getTokensBefore() {
+            return tokensBefore;
+        }
+
+        public String getPreviousSummary() {
+            return previousSummary;
+        }
+
+        public List<String> getReadFiles() {
+            return readFiles;
+        }
+
+        public List<String> getModifiedFiles() {
+            return modifiedFiles;
+        }
+    }
+
+    /** 压缩执行阶段产出（已生成最终摘要并拼好文件清单）。 */
+    public static final class CompactResult {
+        private final String summary;
+        private final int tokensBefore;
+        private final List<AgentMessage> retainedTail;
+        private final List<String> readFiles;
+        private final List<String> modifiedFiles;
+
+        public CompactResult(
+                String summary,
+                int tokensBefore,
+                List<AgentMessage> retainedTail,
+                List<String> readFiles,
+                List<String> modifiedFiles
+        ) {
+            this.summary = summary;
+            this.tokensBefore = tokensBefore;
+            this.retainedTail = retainedTail;
+            this.readFiles = readFiles;
+            this.modifiedFiles = modifiedFiles;
+        }
+
+        public String getSummary() {
+            return summary;
+        }
+
+        public int getTokensBefore() {
+            return tokensBefore;
+        }
+
+        public List<AgentMessage> getRetainedTail() {
+            return retainedTail;
+        }
+
+        public List<String> getReadFiles() {
+            return readFiles;
+        }
+
+        public List<String> getModifiedFiles() {
+            return modifiedFiles;
+        }
+    }
+
+    /**
+     * 按 chars/4 启发式估算单条消息的 Token 数。
+     *
+     * @param msg 消息对象
+     * @return 估算 Token 数
+     */
     public static int estimateTokens(AgentMessage msg) {
         int chars = 0;
         if (msg.getText() != null) {
             chars += msg.getText().length();
         }
         for (AgentMessage.ToolCall tc : msg.getToolCalls()) {
-            chars += tc.name().length();
+            chars += tc.getName().length();
             try {
-                chars += MAPPER.writeValueAsString(tc.arguments()).length();
+                chars += MAPPER.writeValueAsString(tc.getArguments()).length();
             } catch (Exception ignored) {
+                // 估算阶段忽略偶发序列化失败，不影响主流程
             }
         }
-        return (int) Math.ceil(chars / 4.0);
+        return (int) Math.ceil(chars / CHARS_PER_TOKEN);
     }
 
-    /** Mirrors Pi's estimateContextTokens: real provider usage + trailing heuristic. */
+    /**
+     * 混合估算当前上下文总 Token 数（对应 Pi 原版 estimateContextTokens）：
+     * 从后往前找最后一条有效 ASSISTANT 回复的真实 usage，再加上其后所有消息的启发式估算。
+     *
+     * @param messages 当前上下文消息列表
+     * @return 估算总 Token 数
+     */
     public static int estimateContextTokens(List<AgentMessage> messages) {
         int lastUsageIdx = -1;
         int usageTokens = 0;
@@ -118,25 +278,43 @@ public class ContextCompactor {
         return usageTokens + trailing;
     }
 
+    /**
+     * 判断当前上下文是否已超过触发自动压缩的安全水位线。
+     *
+     * @param contextTokens 当前估算 Token 数
+     * @param contextWindow 模型上下文窗口大小
+     * @param settings      压缩配置
+     * @return true 表示需要触发压缩
+     */
     public static boolean shouldCompact(int contextTokens, int contextWindow, Settings settings) {
-        return settings.enabled() && contextTokens > contextWindow - settings.reserveTokens();
+        return settings.isEnabled() && contextTokens > contextWindow - settings.getReserveTokens();
     }
 
     /**
      * 找合法切点：明确排除 TOOL_RESULT！
      * 原因：切点含义是 "从该下标开始保留"，如果切在 TOOL_RESULT 上，前面对应的 assistant(toolCall) 就被裁掉了，
      * 导致发给模型时出现孤立的 tool 消息而直接 400 报错。
+     *
+     * @param messages 待切分消息列表
+     * @return 所有合法切点下标
      */
     public static List<Integer> findValidCutPoints(List<AgentMessage> messages) {
-        List<Integer> points = new ArrayList<>();
+        List<Integer> points = new ArrayList<Integer>();
         for (int i = 0; i < messages.size(); i++) {
             if (messages.get(i).getRole() != AgentMessage.Role.TOOL_RESULT) {
-                points.add(i);
+                points.add(Integer.valueOf(i));
             }
         }
         return points;
     }
 
+    /**
+     * 倒序累加近期消息 Token，计算最优安全切点并判断是否发生 Split Turn。
+     *
+     * @param messages         可压缩消息列表
+     * @param keepRecentTokens 期望原文保留的近期 Token 预算
+     * @return 切点计算结果
+     */
     public static CutPoint findCutPoint(List<AgentMessage> messages, int keepRecentTokens) {
         List<Integer> valid = findValidCutPoints(messages);
         if (valid.isEmpty()) {
@@ -144,13 +322,13 @@ public class ContextCompactor {
         }
 
         int accumulated = 0;
-        int cutIndex = valid.get(0);
+        int cutIndex = valid.get(0).intValue();
         for (int i = messages.size() - 1; i >= 0; i--) {
             accumulated += estimateTokens(messages.get(i));
             if (accumulated >= keepRecentTokens) {
-                for (int c : valid) {
-                    if (c >= i) {
-                        cutIndex = c;
+                for (Integer c : valid) {
+                    if (c.intValue() >= i) {
+                        cutIndex = c.intValue();
                         break;
                     }
                 }
@@ -173,8 +351,16 @@ public class ContextCompactor {
         return new CutPoint(cutIndex, turnStart, !isUserStart && turnStart != -1);
     }
 
+    /**
+     * 第一阶段（纯计算）：基于当前活跃分支路径，切分出待总结历史、Split Turn 前缀、保留尾部及文件操作清单。
+     *
+     * @param pathEntries 当前活跃分支的会话节点列表
+     * @param settings    压缩配置
+     * @return 压缩准备对象；若无可压缩内容则返回 null
+     */
     public static Preparation prepareCompaction(List<SessionEntry> pathEntries, Settings settings) {
-        if (pathEntries.isEmpty() || pathEntries.get(pathEntries.size() - 1).getType() == SessionEntry.Type.COMPACTION) {
+        if (pathEntries.isEmpty()
+                || pathEntries.get(pathEntries.size() - 1).getType() == SessionEntry.Type.COMPACTION) {
             return null;
         }
 
@@ -187,11 +373,12 @@ public class ContextCompactor {
         }
 
         String previousSummary = null;
-        Set<String> readFiles = new LinkedHashSet<>();
-        Set<String> modifiedFiles = new LinkedHashSet<>();
-        List<AgentMessage> compactable = new ArrayList<>();
+        Set<String> readFiles = new LinkedHashSet<String>();
+        Set<String> modifiedFiles = new LinkedHashSet<String>();
+        List<AgentMessage> compactable = new ArrayList<AgentMessage>();
 
         if (prevCompIdx >= 0) {
+            // 增量滚动压缩：复用上一次的摘要、文件清单与 retainedTail，不重复扫描远古消息
             SessionEntry prev = pathEntries.get(prevCompIdx);
             previousSummary = prev.getSummary();
             readFiles.addAll(prev.getReadFiles());
@@ -215,22 +402,24 @@ public class ContextCompactor {
             return null;
         }
 
-        List<AgentMessage> currentContext = new ArrayList<>();
+        List<AgentMessage> currentContext = new ArrayList<AgentMessage>(compactable.size() + 1);
         if (previousSummary != null) {
             currentContext.add(AgentMessage.compactionSummary(previousSummary));
         }
         currentContext.addAll(compactable);
         int tokensBefore = estimateContextTokens(currentContext);
 
-        CutPoint cut = findCutPoint(compactable, settings.keepRecentTokens());
-        int historyEnd = cut.isSplitTurn() ? cut.turnStartIndex() : cut.firstKeptIndex();
+        CutPoint cut = findCutPoint(compactable, settings.getKeepRecentTokens());
+        int historyEnd = cut.isSplitTurn() ? cut.getTurnStartIndex() : cut.getFirstKeptIndex();
 
-        List<AgentMessage> toSummarize = new ArrayList<>(compactable.subList(0, historyEnd));
+        List<AgentMessage> toSummarize = new ArrayList<AgentMessage>(compactable.subList(0, historyEnd));
         List<AgentMessage> turnPrefix = cut.isSplitTurn()
-                ? new ArrayList<>(compactable.subList(cut.turnStartIndex(), cut.firstKeptIndex()))
-                : List.of();
-        List<AgentMessage> retainedTail = new ArrayList<>(compactable.subList(cut.firstKeptIndex(), compactable.size()));
+                ? new ArrayList<AgentMessage>(compactable.subList(cut.getTurnStartIndex(), cut.getFirstKeptIndex()))
+                : Collections.<AgentMessage>emptyList();
+        List<AgentMessage> retainedTail = new ArrayList<AgentMessage>(
+                compactable.subList(cut.getFirstKeptIndex(), compactable.size()));
 
+        // 由代码确定性提取待压缩历史中读写过的文件路径
         extractFileOps(toSummarize, readFiles, modifiedFiles);
         extractFileOps(turnPrefix, readFiles, modifiedFiles);
 
@@ -241,11 +430,21 @@ public class ContextCompactor {
                 cut.isSplitTurn(),
                 tokensBefore,
                 previousSummary,
-                new ArrayList<>(readFiles),
-                new ArrayList<>(modifiedFiles)
+                new ArrayList<String>(readFiles),
+                new ArrayList<String>(modifiedFiles)
         );
     }
 
+    /**
+     * 第二阶段（调用 LLM）：执行结构化摘要（含 Split Turn 双摘要）并硬拼接文件操作清单。
+     *
+     * @param prep          第一阶段准备结果
+     * @param llmClient     大模型客户端
+     * @param model         摘要使用的模型标识
+     * @param reserveTokens 预留 Token 空间
+     * @param cancelToken   协作式取消令牌
+     * @return 压缩结果
+     */
     public static CompactResult compact(
             Preparation prep,
             LlmClient llmClient,
@@ -253,25 +452,37 @@ public class ContextCompactor {
             int reserveTokens,
             CancelToken cancelToken
     ) {
-        int maxSummaryTokens = Math.max(512, (int) (0.8 * reserveTokens));
+        int maxSummaryTokens = Math.max(MIN_SUMMARY_TOKENS, (int) (SUMMARY_RESERVE_RATIO * reserveTokens));
         String summary;
 
-        if (prep.isSplitTurn() && !prep.turnPrefixMessages().isEmpty()) {
-            String historyText = prep.messagesToSummarize().isEmpty()
+        if (prep.isSplitTurn() && !prep.getTurnPrefixMessages().isEmpty()) {
+            String historyText = prep.getMessagesToSummarize().isEmpty()
                     ? "No prior history."
-                    : callSummarizer(llmClient, model, prep.messagesToSummarize(), prep.previousSummary(), maxSummaryTokens, cancelToken);
-            String prefixText = callTurnPrefixSummarizer(llmClient, model, prep.turnPrefixMessages(), maxSummaryTokens, cancelToken);
+                    : callSummarizer(
+                            llmClient, model, prep.getMessagesToSummarize(),
+                            prep.getPreviousSummary(), maxSummaryTokens, cancelToken);
+            String prefixText = callTurnPrefixSummarizer(
+                    llmClient, model, prep.getTurnPrefixMessages(), maxSummaryTokens, cancelToken);
             summary = historyText + "\n\n---\n\n**Turn Context (split turn):**\n\n" + prefixText;
         } else {
-            summary = callSummarizer(llmClient, model, prep.messagesToSummarize(), prep.previousSummary(), maxSummaryTokens, cancelToken);
+            summary = callSummarizer(
+                    llmClient, model, prep.getMessagesToSummarize(),
+                    prep.getPreviousSummary(), maxSummaryTokens, cancelToken);
         }
 
-        // Deterministic file list appended by code (never rely solely on LLM memory)
-        summary += formatFileOps(prep.readFiles(), prep.modifiedFiles());
+        // 代码硬提取的文件清单直接拼在摘要末尾，不赌大模型记忆力
+        summary += formatFileOps(prep.getReadFiles(), prep.getModifiedFiles());
 
-        return new CompactResult(summary, prep.tokensBefore(), prep.retainedTail(), prep.readFiles(), prep.modifiedFiles());
+        return new CompactResult(
+                summary,
+                prep.getTokensBefore(),
+                prep.getRetainedTail(),
+                prep.getReadFiles(),
+                prep.getModifiedFiles()
+        );
     }
 
+    /** 调用 LLM 生成（或增量更新）6 段式历史摘要；显式传 disableCache=true 避免污染主会话缓存。 */
     private static String callSummarizer(
             LlmClient llmClient,
             String model,
@@ -282,21 +493,29 @@ public class ContextCompactor {
     ) {
         StringBuilder sb = new StringBuilder();
         sb.append("<conversation>\n").append(serializeConversation(messages)).append("\n</conversation>\n\n");
-        if (previousSummary != null && !previousSummary.isBlank()) {
+        if (previousSummary != null && !previousSummary.trim().isEmpty()) {
             sb.append("<previous-summary>\n").append(previousSummary).append("\n</previous-summary>\n\n");
             sb.append(UPDATE_SUMMARIZATION_PROMPT);
         } else {
             sb.append(SUMMARIZATION_PROMPT);
         }
         LlmClient.LlmRequest req = new LlmClient.LlmRequest(
-                model, SUMMARIZATION_SYSTEM_PROMPT, List.of(AgentMessage.user(sb.toString())), List.of(), maxTokens, true);
+                model,
+                SUMMARIZATION_SYSTEM_PROMPT,
+                Collections.singletonList(AgentMessage.user(sb.toString())),
+                Collections.<LlmClient.ToolSpec>emptyList(),
+                maxTokens,
+                true
+        );
         AgentMessage resp = llmClient.stream(req, null, cancelToken);
-        if (resp.getStopReason() == AgentMessage.StopReason.ERROR || resp.getStopReason() == AgentMessage.StopReason.ABORTED) {
+        if (resp.getStopReason() == AgentMessage.StopReason.ERROR
+                || resp.getStopReason() == AgentMessage.StopReason.ABORTED) {
             throw new RuntimeException("Compaction summarization failed: " + resp.getErrorMessage());
         }
         return resp.getText();
     }
 
+    /** 调用 LLM 单独总结 Split Turn 被切掉的当前轮前半段。 */
     private static String callTurnPrefixSummarizer(
             LlmClient llmClient,
             String model,
@@ -304,48 +523,73 @@ public class ContextCompactor {
             int maxTokens,
             CancelToken cancelToken
     ) {
-        String prompt = "<turn-prefix>\n" + serializeConversation(prefixMessages) + "\n</turn-prefix>\n\n" + TURN_PREFIX_PROMPT;
+        String prompt = "<turn-prefix>\n" + serializeConversation(prefixMessages) + "\n</turn-prefix>\n\n"
+                + TURN_PREFIX_PROMPT;
         LlmClient.LlmRequest req = new LlmClient.LlmRequest(
-                model, SUMMARIZATION_SYSTEM_PROMPT, List.of(AgentMessage.user(prompt)), List.of(), maxTokens, true);
+                model,
+                SUMMARIZATION_SYSTEM_PROMPT,
+                Collections.singletonList(AgentMessage.user(prompt)),
+                Collections.<LlmClient.ToolSpec>emptyList(),
+                maxTokens,
+                true
+        );
         AgentMessage resp = llmClient.stream(req, null, cancelToken);
-        if (resp.getStopReason() == AgentMessage.StopReason.ERROR || resp.getStopReason() == AgentMessage.StopReason.ABORTED) {
+        if (resp.getStopReason() == AgentMessage.StopReason.ERROR
+                || resp.getStopReason() == AgentMessage.StopReason.ABORTED) {
             throw new RuntimeException("Turn-prefix summarization failed: " + resp.getErrorMessage());
         }
         return resp.getText();
     }
 
+    /** 将消息列表序列化为紧凑纯文本，供摘要模型阅读。 */
     private static String serializeConversation(List<AgentMessage> messages) {
         StringBuilder sb = new StringBuilder();
         for (AgentMessage m : messages) {
             sb.append("[").append(m.getRole()).append("] ");
-            if (m.getText() != null && !m.getText().isBlank()) {
+            if (m.getText() != null && !m.getText().trim().isEmpty()) {
                 sb.append(m.getText());
             }
             for (AgentMessage.ToolCall tc : m.getToolCalls()) {
-                sb.append(" <toolCall name=\"").append(tc.name()).append("\" args=\"").append(tc.arguments()).append("\"/>");
+                sb.append(" <toolCall name=\"")
+                        .append(tc.getName())
+                        .append("\" args=\"")
+                        .append(tc.getArguments())
+                        .append("\"/>");
             }
             sb.append("\n");
         }
         return sb.toString();
     }
 
+    /** 确定性扫描助手发出的 read_file / write_file 工具调用，提取文件路径集合。 */
     private static void extractFileOps(List<AgentMessage> messages, Set<String> readFiles, Set<String> modifiedFiles) {
         for (AgentMessage m : messages) {
-            if (m.getRole() != AgentMessage.Role.ASSISTANT) continue;
+            if (m.getRole() != AgentMessage.Role.ASSISTANT) {
+                continue;
+            }
             for (AgentMessage.ToolCall tc : m.getToolCalls()) {
-                Map<String, Object> args = tc.arguments();
-                if (args == null) continue;
+                Map<String, Object> args = tc.getArguments();
+                if (args == null) {
+                    continue;
+                }
                 Object pathObj = args.get("path");
-                if (!(pathObj instanceof String path) || path.isBlank()) continue;
-                if ("read_file".equals(tc.name())) {
+                if (!(pathObj instanceof String)) {
+                    continue;
+                }
+                String path = (String) pathObj;
+                if (path.trim().isEmpty()) {
+                    continue;
+                }
+                if ("read_file".equals(tc.getName())) {
                     readFiles.add(path);
-                } else if ("write_file".equals(tc.name())) {
+                } else if ("write_file".equals(tc.getName())) {
                     modifiedFiles.add(path);
                 }
             }
         }
     }
 
+    /** 将已读/已改文件清单格式化为固定 XML 块附加到摘要末尾。 */
     private static String formatFileOps(List<String> readFiles, List<String> modifiedFiles) {
         if (readFiles.isEmpty() && modifiedFiles.isEmpty()) {
             return "";

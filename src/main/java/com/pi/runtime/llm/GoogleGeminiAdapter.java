@@ -7,6 +7,8 @@ import com.pi.runtime.model.AgentMessage;
 import com.pi.runtime.model.CancelToken;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.URI;
@@ -16,17 +18,30 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
 
 /**
- * Native Google Gemini Generative Language API SSE streaming adapter
- * (/v1beta/models/{model}:streamGenerateContent?alt=sse, mirrors Pi's google-generative-ai.ts).
+ * Google Gemini 原生 Generative Language API SSE 流式适配器
+ * （/v1beta/models/{model}:streamGenerateContent?alt=sse，对应 Pi 原版 google-generative-ai.ts）。
+ *
+ * 【学习重点：Gemini 协议与 OpenAI/Anthropic 的核心差异】
+ * 1. 模型名拼在 URL 路径里而非请求体 JSON 中，鉴权通过请求头 "x-goog-api-key" 传递；
+ * 2. 助手角色名是 "model" 而非 "assistant"，每条消息的内容统一包在 "parts" 数组中；
+ * 3. 工具调用通过 "functionCall"（无需分片拼 JSON，每次完整给出 args 对象）与 "functionResponse" 交互。
+ *
+ * @author pi-java-runtime
  */
 public class GoogleGeminiAdapter implements ProviderAdapter {
+
     private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final int HTTP_ERROR_THRESHOLD = 400;
+    private static final String SSE_DATA_PREFIX = "data:";
+    private static final String SSE_DONE_MARKER = "[DONE]";
+    private static final int READ_BUFFER_SIZE = 4096;
 
     private final HttpClient httpClient;
 
@@ -41,6 +56,9 @@ public class GoogleGeminiAdapter implements ProviderAdapter {
         return ApiProtocol.GOOGLE_GENERATIVE_AI;
     }
 
+    /**
+     * 向 Gemini streamGenerateContent 端点发起流式请求并解析 SSE 响应。
+     */
     @Override
     public AgentMessage stream(
             ModelSpec model,
@@ -57,32 +75,32 @@ public class GoogleGeminiAdapter implements ProviderAdapter {
             Map<String, Object> body = buildRequestBody(model, request);
             String jsonBody = MAPPER.writeValueAsString(body);
 
-            String endpoint = buildStreamEndpoint(model.baseUrl(), model.id());
+            String endpoint = buildStreamEndpoint(model.getBaseUrl(), model.getId());
             HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
                     .uri(URI.create(endpoint))
                     .timeout(Duration.ofMinutes(3))
                     .header("Content-Type", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(jsonBody, StandardCharsets.UTF_8));
-            if (apiKey != null && !apiKey.isBlank()) {
+            if (apiKey != null && !apiKey.trim().isEmpty()) {
                 reqBuilder.header("x-goog-api-key", apiKey);
             }
 
             HttpResponse<InputStream> response = httpClient.send(
                     reqBuilder.build(), HttpResponse.BodyHandlers.ofInputStream());
 
-            if (response.statusCode() >= 400) {
-                String errBody = new String(response.body().readAllBytes(), StandardCharsets.UTF_8);
+            if (response.statusCode() >= HTTP_ERROR_THRESHOLD) {
+                String errBody = readStreamAsUtf8(response.body());
                 return AgentMessage.assistantError(
                         AgentMessage.StopReason.ERROR,
                         "HTTP " + response.statusCode() + ": " + errBody);
             }
 
-            InputStream stream = response.body();
+            final InputStream stream = response.body();
             if (cancelToken != null) {
-                cancelToken.onCancel(() -> {
-                    try {
-                        stream.close();
-                    } catch (Exception ignored) {
+                cancelToken.onCancel(new Runnable() {
+                    @Override
+                    public void run() {
+                        closeQuietly(stream);
                     }
                 });
             }
@@ -96,6 +114,7 @@ public class GoogleGeminiAdapter implements ProviderAdapter {
         }
     }
 
+    /** 拼装 Gemini 流式 SSE 端点 URL（必须带 ?alt=sse 才会返回标准 SSE 行流）。 */
     static String buildStreamEndpoint(String baseUrl, String modelId) {
         String trimmed = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
         if (trimmed.contains(":streamGenerateContent")) {
@@ -107,87 +126,117 @@ public class GoogleGeminiAdapter implements ProviderAdapter {
         return trimmed + "/v1beta/models/" + modelId + ":streamGenerateContent?alt=sse";
     }
 
+    /**
+     * 将内部统一请求转换为 Gemini generateContent 请求体（systemInstruction + contents + functionDeclarations）。
+     *
+     * @param model   模型元数据
+     * @param request 统一请求对象
+     * @return 请求体 Map
+     */
     Map<String, Object> buildRequestBody(ModelSpec model, LlmClient.LlmRequest request) {
-        Map<String, Object> body = new LinkedHashMap<>();
+        Map<String, Object> body = new LinkedHashMap<String, Object>(4);
 
-        if (request.systemPrompt() != null && !request.systemPrompt().isBlank()) {
-            body.put("systemInstruction", Map.of(
-                    "parts", List.of(Map.of("text", request.systemPrompt()))
-            ));
+        if (request.getSystemPrompt() != null && !request.getSystemPrompt().trim().isEmpty()) {
+            Map<String, Object> textPart = Collections.<String, Object>singletonMap("text", request.getSystemPrompt());
+            body.put("systemInstruction", Collections.<String, Object>singletonMap("parts", Collections.singletonList(textPart)));
         }
 
-        List<Map<String, Object>> contents = new ArrayList<>();
-        for (AgentMessage msg : request.messages()) {
+        List<Map<String, Object>> contents = new ArrayList<Map<String, Object>>(request.getMessages().size());
+        for (AgentMessage msg : request.getMessages()) {
             switch (msg.getRole()) {
-                case USER -> contents.add(Map.of(
-                        "role", "user",
-                        "parts", List.of(Map.of("text", msg.getText() == null ? "" : msg.getText()))
-                ));
-                case COMPACTION_SUMMARY -> contents.add(Map.of(
-                        "role", "user",
-                        "parts", List.of(Map.of(
-                                "text", "[Conversation Summary Checkpoint]\n" + (msg.getText() == null ? "" : msg.getText())
-                        ))
-                ));
-                case TOOL_RESULT -> {
-                    Map<String, Object> fnResp = new LinkedHashMap<>();
-                    fnResp.put("name", msg.getToolName() == null ? "tool" : msg.getToolName());
-                    fnResp.put("response", Map.of(
-                            "output", msg.getText() == null ? "" : msg.getText(),
-                            "isError", msg.isError()
-                    ));
-                    contents.add(Map.of(
-                            "role", "user",
-                            "parts", List.of(Map.of("functionResponse", fnResp))
-                    ));
+                case USER: {
+                    Map<String, Object> part = Collections.<String, Object>singletonMap("text", msg.getText() == null ? "" : msg.getText());
+                    contents.add(buildContentMessage("user", Collections.singletonList(part)));
+                    break;
                 }
-                case ASSISTANT -> {
-                    List<Map<String, Object>> parts = new ArrayList<>();
+                case COMPACTION_SUMMARY: {
+                    String summaryText = "[Conversation Summary Checkpoint]\n" + (msg.getText() == null ? "" : msg.getText());
+                    Map<String, Object> part = Collections.<String, Object>singletonMap("text", summaryText);
+                    contents.add(buildContentMessage("user", Collections.singletonList(part)));
+                    break;
+                }
+                case TOOL_RESULT: {
+                    // Gemini 工具结果用 functionResponse 包装，并按函数名（name）与上轮 functionCall 对应
+                    Map<String, Object> respPayload = new LinkedHashMap<String, Object>(2);
+                    respPayload.put("output", msg.getText() == null ? "" : msg.getText());
+                    respPayload.put("isError", Boolean.valueOf(msg.isError()));
+
+                    Map<String, Object> fnResp = new LinkedHashMap<String, Object>(2);
+                    fnResp.put("name", msg.getToolName() == null ? "tool" : msg.getToolName());
+                    fnResp.put("response", respPayload);
+
+                    Map<String, Object> part = Collections.<String, Object>singletonMap("functionResponse", fnResp);
+                    contents.add(buildContentMessage("user", Collections.singletonList(part)));
+                    break;
+                }
+                case ASSISTANT: {
+                    List<Map<String, Object>> parts = new ArrayList<Map<String, Object>>();
                     if (msg.getText() != null && !msg.getText().isEmpty()) {
-                        parts.add(Map.of("text", msg.getText()));
+                        parts.add(Collections.<String, Object>singletonMap("text", msg.getText()));
                     }
                     for (AgentMessage.ToolCall tc : msg.getToolCalls()) {
-                        Map<String, Object> fnCall = new LinkedHashMap<>();
-                        fnCall.put("name", tc.name());
-                        fnCall.put("args", tc.arguments() == null ? Map.of() : tc.arguments());
-                        parts.add(Map.of("functionCall", fnCall));
+                        Map<String, Object> fnCall = new LinkedHashMap<String, Object>(2);
+                        fnCall.put("name", tc.getName());
+                        fnCall.put("args", tc.getArguments() == null ? Collections.<String, Object>emptyMap() : tc.getArguments());
+                        parts.add(Collections.<String, Object>singletonMap("functionCall", fnCall));
                     }
                     if (!parts.isEmpty()) {
-                        contents.add(Map.of("role", "model", "parts", parts));
+                        contents.add(buildContentMessage("model", parts));
                     }
+                    break;
                 }
+                default:
+                    break;
             }
         }
         body.put("contents", contents);
 
-        if (request.tools() != null && !request.tools().isEmpty()) {
-            List<Map<String, Object>> decls = new ArrayList<>();
-            for (LlmClient.ToolSpec spec : request.tools()) {
-                Map<String, Object> decl = new LinkedHashMap<>();
-                decl.put("name", spec.name());
-                decl.put("description", spec.description());
-                decl.put("parameters", spec.parametersSchema());
+        if (!request.getTools().isEmpty()) {
+            List<Map<String, Object>> decls = new ArrayList<Map<String, Object>>(request.getTools().size());
+            for (LlmClient.ToolSpec spec : request.getTools()) {
+                Map<String, Object> decl = new LinkedHashMap<String, Object>(4);
+                decl.put("name", spec.getName());
+                decl.put("description", spec.getDescription());
+                decl.put("parameters", spec.getParametersSchema());
                 decls.add(decl);
             }
-            body.put("tools", List.of(Map.of("functionDeclarations", decls)));
+            Map<String, Object> toolWrapper = Collections.<String, Object>singletonMap("functionDeclarations", decls);
+            body.put("tools", Collections.singletonList(toolWrapper));
         }
 
-        int maxTokens = request.maxTokens() > 0
-                ? Math.min(request.maxTokens(), model.maxOutputTokens())
-                : model.maxOutputTokens();
-        body.put("generationConfig", Map.of("maxOutputTokens", maxTokens));
+        int maxTokens = request.getMaxTokens() > 0
+                ? Math.min(request.getMaxTokens(), model.getMaxOutputTokens())
+                : model.getMaxOutputTokens();
+        body.put("generationConfig", Collections.<String, Object>singletonMap("maxOutputTokens", Integer.valueOf(maxTokens)));
         return body;
     }
 
+    private Map<String, Object> buildContentMessage(String role, List<Map<String, Object>> parts) {
+        Map<String, Object> item = new LinkedHashMap<String, Object>(2);
+        item.put("role", role);
+        item.put("parts", parts);
+        return item;
+    }
+
+    /**
+     * 逐行解析 Gemini SSE 响应，提取增量文本、functionCall 与 usageMetadata。
+     *
+     * @param stream      HTTP 响应流
+     * @param onTextDelta 文本增量回调
+     * @param cancelToken 取消令牌
+     * @return 完整助手消息
+     * @throws Exception IO 或 JSON 解析异常
+     */
     AgentMessage parseSseStream(
             InputStream stream,
             Consumer<String> onTextDelta,
             CancelToken cancelToken
     ) throws Exception {
         StringBuilder textBuilder = new StringBuilder();
-        List<AgentMessage.ToolCall> toolCalls = new ArrayList<>();
+        List<AgentMessage.ToolCall> toolCalls = new ArrayList<AgentMessage.ToolCall>();
         String finishReasonRaw = null;
         AgentMessage.Usage usage = null;
+        // Gemini 部分版本不返回 toolCall id，用本地递增序号兜底生成唯一 id
         int callSeq = 0;
 
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
@@ -196,15 +245,17 @@ public class GoogleGeminiAdapter implements ProviderAdapter {
                 if (cancelToken != null && cancelToken.isCancelled()) {
                     return AgentMessage.assistantError(AgentMessage.StopReason.ABORTED, "Stream aborted by user");
                 }
-                if (!line.startsWith("data:")) {
+                if (!line.startsWith(SSE_DATA_PREFIX)) {
                     continue;
                 }
-                String payload = line.substring(5).trim();
-                if (payload.isEmpty() || "[DONE]".equals(payload)) {
+                String payload = line.substring(SSE_DATA_PREFIX.length()).trim();
+                if (payload.isEmpty() || SSE_DONE_MARKER.equals(payload)) {
                     continue;
                 }
 
                 JsonNode root = MAPPER.readTree(payload);
+
+                // 每个 chunk 都可能携带最新累计的 usageMetadata，直接覆盖取最终值即可
                 JsonNode u = root.path("usageMetadata");
                 if (u.isObject()) {
                     int prompt = u.path("promptTokenCount").asInt(0);
@@ -215,7 +266,7 @@ public class GoogleGeminiAdapter implements ProviderAdapter {
                 }
 
                 JsonNode candidates = root.path("candidates");
-                if (candidates.isArray() && !candidates.isEmpty()) {
+                if (candidates.isArray() && candidates.size() > 0) {
                     JsonNode cand = candidates.get(0);
                     if (cand.hasNonNull("finishReason")) {
                         finishReasonRaw = cand.get("finishReason").asText();
@@ -236,8 +287,8 @@ public class GoogleGeminiAdapter implements ProviderAdapter {
                                 JsonNode fc = part.get("functionCall");
                                 String name = fc.path("name").asText("");
                                 Map<String, Object> args = fc.has("args")
-                                        ? MAPPER.convertValue(fc.get("args"), new TypeReference<>() {})
-                                        : Map.of();
+                                        ? MAPPER.convertValue(fc.get("args"), new TypeReference<Map<String, Object>>() {})
+                                        : Collections.<String, Object>emptyMap();
                                 String id = fc.hasNonNull("id") ? fc.get("id").asText() : ("gemini_call_" + (++callSeq));
                                 toolCalls.add(new AgentMessage.ToolCall(id, name, args));
                             }
@@ -251,6 +302,7 @@ public class GoogleGeminiAdapter implements ProviderAdapter {
         return AgentMessage.assistant(textBuilder.toString(), toolCalls, stopReason, usage);
     }
 
+    /** 将 Gemini finishReason（MAX_TOKENS / STOP）映射为内部统一 {@link AgentMessage.StopReason}。 */
     private static AgentMessage.StopReason mapFinishReason(String raw, boolean hasToolCalls) {
         if ("MAX_TOKENS".equals(raw)) {
             return AgentMessage.StopReason.LENGTH;
@@ -259,5 +311,23 @@ public class GoogleGeminiAdapter implements ProviderAdapter {
             return AgentMessage.StopReason.TOOL_USE;
         }
         return AgentMessage.StopReason.STOP;
+    }
+
+    private static String readStreamAsUtf8(InputStream in) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buffer = new byte[READ_BUFFER_SIZE];
+        int len;
+        while ((len = in.read(buffer)) != -1) {
+            out.write(buffer, 0, len);
+        }
+        return new String(out.toByteArray(), StandardCharsets.UTF_8);
+    }
+
+    private static void closeQuietly(InputStream stream) {
+        try {
+            stream.close();
+        } catch (IOException ignored) {
+            // 取消阶段关闭流可能抛出已关闭异常，属于预期行为
+        }
     }
 }
