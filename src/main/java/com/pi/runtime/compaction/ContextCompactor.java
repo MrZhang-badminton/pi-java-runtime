@@ -339,6 +339,15 @@ public final class ContextCompactor {
     /**
      * 倒序累加近期消息 Token，计算最优安全切点并判断是否发生 Split Turn。
      *
+     * 【图解切分后的三段区间】
+     * - 正常切分（切点正好在某个 USER 消息开头，isSplitTurn = false）：
+     *   [0, firstKeptIndex)  -> toSummarize（交给 LLM 压缩成 6 段式历史摘要）
+     *   [firstKeptIndex, N)  -> retainedTail（原文保留在最新上下文中）
+     * - 超长单轮切分（切点落在某个超长轮次中间的 ASSISTANT 上，isSplitTurn = true）：
+     *   [0, turnStartIndex)              -> toSummarize（更早的完整历史）
+     *   [turnStartIndex, firstKeptIndex) -> turnPrefix（被切掉的当前轮前半段，用 TURN_PREFIX_PROMPT 单独总结）
+     *   [firstKeptIndex, N)              -> retainedTail（保留的当前轮后半段原文）
+     *
      * @param messages         可压缩消息列表
      * @param keepRecentTokens 期望原文保留的近期 Token 预算
      * @return 切点计算结果
@@ -351,6 +360,7 @@ public final class ContextCompactor {
 
         int accumulated = 0;
         int cutIndex = valid.get(0).intValue();
+        // 从最新消息往前倒序累加估算 Token，一旦满足 keepRecentTokens 预算，向后找最近的合法切点（非 TOOL_RESULT）
         for (int i = messages.size() - 1; i >= 0; i--) {
             accumulated += estimateTokens(messages.get(i));
             if (accumulated >= keepRecentTokens) {

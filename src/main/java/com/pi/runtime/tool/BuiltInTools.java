@@ -254,6 +254,9 @@ public final class BuiltInTools {
                     throw new IOException("File not found: " + relPath);
                 }
 
+                // 统计 old_text 精确出现次数：
+                // 0 次 -> 说明模型记错了文件内容，提示其先用 read_file 核对；
+                // >1 次且未显式 replace_all=true -> 拒绝模糊替换，防止误改同名片段
                 String original = new String(Files.readAllBytes(target), StandardCharsets.UTF_8);
                 int occurrences = countOccurrences(original, oldText);
                 if (occurrences == 0) {
@@ -266,6 +269,7 @@ public final class BuiltInTools {
                                     + "'. Provide more surrounding context for a unique match or pass replace_all=true.");
                 }
 
+                // 执行精确字面量替换（不用 String.replaceFirst，避免 old_text/new_text 含正则元字符 $ 或 \ 被误解析）
                 String updated;
                 int replacedCount;
                 if (replaceAll) {
@@ -432,15 +436,18 @@ public final class BuiltInTools {
     ) {
         try {
             byte[] bytes = Files.readAllBytes(file);
+            // 探测前 512 字节是否含 NUL 字节，快速过滤图片、jar、class 等二进制文件
             if (isLikelyBinary(bytes)) {
                 return;
             }
             String content = new String(bytes, StandardCharsets.UTF_8);
+            // 统一转为 POSIX 斜杠路径，避免 Windows/macOS 路径展示不一致
             String rel = root.relativize(file).toString().replace('\\', '/');
             String[] lines = content.split("\r?\n", -1);
             for (int i = 0; i < lines.length; i++) {
                 Matcher m = pattern.matcher(lines[i]);
                 if (m.find()) {
+                    // 达到 max_results 上限立刻标记截断并提前停止扫描，控制返回 Token 量
                     if (matches.size() >= maxResults) {
                         truncated[0] = true;
                         return;

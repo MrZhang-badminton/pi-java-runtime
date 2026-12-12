@@ -68,10 +68,12 @@ public class AgentSession {
         this.contextWindow = contextWindow;
         this.agent = new Agent(llmClient, tools, initialModel, systemPrompt);
 
-        // 启动时从树形会话重建活跃分支上下文
+        // 启动时从树形会话重建活跃分支上下文（若存在 COMPACTION 节点则直接从最后一个摘要起步）
         this.agent.replaceMessages(sessionManager.buildContextMessages());
 
-        // 自动监听 MESSAGE_END 并将非溢出错误消息持久化到 JSONL 树
+        // 自动监听 MESSAGE_END 并将有效消息追加持久化到 JSONL 树：
+        // 关键细节：刻意跳过 Context Overflow 产生的临时 ERROR 消息不落盘，
+        // 这样在溢出恢复触发 compact() 时，磁盘树末尾与内存清脏尾后的状态严格对齐（停在 USER 或 TOOL_RESULT）。
         this.agent.subscribe(new Consumer<AgentEvent>() {
             @Override
             public void accept(AgentEvent event) {
@@ -95,12 +97,15 @@ public class AgentSession {
     }
 
     /**
-     * 发起一轮完整对话：内置 Context Overflow 应急压缩续跑 + 轮后水位线自动压缩。
+     * 发起一轮完整对话，提供两道上下文压缩保险：
+     * 1. 被动保险（事后救火）：promptWithOverflowRecovery 捕获循环中途的 Context Overflow -> 压缩 -> continueRun() 续跑；
+     * 2. 主动保险（事前预防）：整轮正常结束后估算 Token 水位线，超过 contextWindow - reserveTokens 时提前压缩。
      *
      * @param userText 用户输入文本
      * @return 本轮产生的消息列表
      */
     public List<AgentMessage> prompt(String userText) {
+        // 第 1 道保险：运行期间若触发上下文溢出，回调 compact() 并自动从断点续跑
         List<AgentMessage> produced = agent.promptWithOverflowRecovery(
                 userText,
                 new Supplier<Boolean>() {
@@ -115,7 +120,7 @@ public class AgentSession {
                 DEFAULT_MAX_OVERFLOW_RETRIES
         );
 
-        // 每轮正常结束后检查 Token 水位线，超过安全阈值则主动执行预防性压缩
+        // 第 2 道保险：每轮正常结束后检查混合 Token 水位线，超阈值则主动压缩，避免下一轮撞墙
         int estimatedTokens = ContextCompactor.estimateContextTokens(agent.getMessages());
         if (ContextCompactor.shouldCompact(estimatedTokens, contextWindow, compactionSettings)) {
             agent.emit(AgentEvent.info(
@@ -136,7 +141,9 @@ public class AgentSession {
     }
 
     /**
-     * 使用指定配置执行上下文压缩：追加 COMPACTION 节点并刷新 Agent 内存上下文。
+     * 使用指定配置执行两阶段上下文压缩：
+     * 1. prepareCompaction（纯计算）：找安全切点、分离历史/Split Turn 前缀/保留尾部、代码硬提取文件清单；
+     * 2. compact（调 LLM）：生成 6 段式摘要（disableCache=true 避免污染主缓存），追加 COMPACTION 节点并刷新内存。
      *
      * @param settings 压缩配置
      * @return true 表示压缩完成，false 表示当前无可压缩内容
@@ -145,19 +152,23 @@ public class AgentSession {
         if (agent.isRunning()) {
             throw new IllegalStateException("Cannot compact while agent is running");
         }
+        // 第一阶段：基于当前活跃分支路径计算切点与待摘要切片（不发网络请求）
         ContextCompactor.Preparation prep =
                 ContextCompactor.prepareCompaction(sessionManager.getActivePath(), settings);
         if (prep == null) {
             return false;
         }
+        // 第二阶段：调用 LLM 生成摘要并硬拼 readFiles / modifiedFiles
         ContextCompactor.CompactResult res = ContextCompactor.compact(
                 prep, llmClient, agent.getModel(), settings.getReserveTokens(), new CancelToken());
+        // 以追加写方式落盘 COMPACTION 检查点（不删除旧记录，保留完整历史可回溯）
         sessionManager.appendCompaction(
                 res.getSummary(),
                 res.getTokensBefore(),
                 res.getRetainedTail(),
                 res.getReadFiles(),
                 res.getModifiedFiles());
+        // 用新的 [COMPACTION_SUMMARY, retainedTail...] 替换 Agent 内存上下文
         agent.replaceMessages(sessionManager.buildContextMessages());
         agent.emit(AgentEvent.info(
                 AgentEvent.Type.COMPACTION_DONE,

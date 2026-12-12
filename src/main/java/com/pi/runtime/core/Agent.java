@@ -120,17 +120,25 @@ public class Agent {
     /**
      * 发起一次多消息输入请求，通过 CAS 保证同一时刻只有一个 prompt 在运行。
      *
+     * 【单步 Debug 要点】
+     * 1. running.compareAndSet(false, true) 防止并发重入：运行中若用户想插话或排队，应走 steer()/followUp()；
+     * 2. 每次运行都新建独立的 CancelToken，避免上一次取消信号污染本次运行；
+     * 3. finally 块里必须清空 activeCancelToken 并复位 running=false，保证异常退出后 Agent 仍可继续对话。
+     *
      * @param inputMessages 输入消息列表
      * @return 本次运行期间新产生的所有消息列表
      */
     public List<AgentMessage> prompt(List<AgentMessage> inputMessages) {
+        // 互斥检查：同一 Agent 实例同一时刻只允许一个主循环在跑，防止 contextMessages 被并发写乱
         if (!running.compareAndSet(false, true)) {
             throw new IllegalStateException(
                     "Agent is already processing a prompt. Use steer() or followUp() to queue messages, or abort().");
         }
+        // 为本次运行创建全新取消令牌，并暴露给 abort() 方法供主线程随时触发
         CancelToken token = new CancelToken();
         this.activeCancelToken = token;
         try {
+            // 把当前模型、步数预算、以及两个并发队列的排空函数打包成不可变 Config 交给内核循环
             AgentLoop.Config config = new AgentLoop.Config(
                     model,
                     systemPrompt,
@@ -142,6 +150,7 @@ public class Agent {
             );
             return loop.run(messages, inputMessages, config, token, this::emit);
         } finally {
+            // 无论正常结束、报错还是被打断，都释放运行态锁与令牌引用
             this.activeCancelToken = null;
             running.set(false);
         }
@@ -149,7 +158,10 @@ public class Agent {
 
     /**
      * 从当前上下文直接续跑（不重复追加用户输入，对应 Pi 原版 agentLoopContinue）。
-     * 常用于 Context Overflow 压缩后或瞬时异常恢复后的自动续跑。
+     *
+     * 【适用场景】
+     * 当 prompt() 在第 N 步工具循环中途因为 Context Overflow 报错退出后：
+     * 外层先清理末尾 ERROR 消息、执行压缩并 replaceMessages()，然后调用本方法从断点（USER 或 TOOL_RESULT）继续跑。
      *
      * @return 本次续跑期间新产生的消息列表
      */
@@ -170,6 +182,7 @@ public class Agent {
                     () -> drainQueue(steeringQueue),
                     () -> drainQueue(followUpQueue)
             );
+            // 与 prompt() 的唯一区别：走 loop.runContinue()，直接复用当前 messages 而不追加新 USER 消息
             return loop.runContinue(messages, config, token, this::emit);
         } finally {
             this.activeCancelToken = null;
@@ -178,8 +191,15 @@ public class Agent {
     }
 
     /**
-     * 带 Context Overflow 自动压缩续跑能力的对话入口：
-     * 当上游返回上下文超长错误时，自动清理末尾失败消息 -> 调用 compactAndReload 压缩并刷新上下文 -> 自动 continueRun() 续跑。
+     * 带 Context Overflow 自动压缩续跑能力的对话入口（对应 Pi 原版溢出恢复闭环）。
+     *
+     * 【完整恢复流程】
+     * 1. 先正常执行 prompt(userText)；
+     * 2. 若返回结果的最后一条消息命中 ContextCompactor.isContextOverflowError()：
+     *    a) removeTrailingErrorMessage()：把内存中失败的 ERROR 助手消息删掉，让上下文退回到合法的 USER 或 TOOL_RESULT；
+     *    b) compactAndReload.get()：回调 AgentSession 触发压缩（写入 COMPACTION 节点并 replaceMessages 刷新内存）；
+     *    c) continueRun()：带着压缩后的精简上下文，从刚才中断的断点无缝接着推理；
+     * 3. 最多重试 maxRecoveryRetries 次（默认 2 次），防止极端超长单条消息导致无限压缩死循环。
      *
      * @param userText           用户输入文本
      * @param compactAndReload   触发压缩并调用 replaceMessages 刷新上下文的回调，返回 true 表示压缩成功可续跑
@@ -191,21 +211,28 @@ public class Agent {
             Supplier<Boolean> compactAndReload,
             int maxRecoveryRetries
     ) {
+        // 第 1 步：正常发起本轮对话（内部可能执行多步工具调用）
         List<AgentMessage> produced = prompt(userText);
         if (compactAndReload == null || maxRecoveryRetries <= 0) {
             return produced;
         }
+        // 第 2 步：若因上下文溢出提前中断，则进入有限次数的“清脏尾 -> 压缩 -> 续跑”恢复循环
         for (int attempt = 1; attempt <= maxRecoveryRetries; attempt++) {
             AgentMessage last = produced.isEmpty() ? null : produced.get(produced.size() - 1);
+            // 正常结束、用户 /abort、或 401/403 等非溢出错误，直接返回不触发压缩
             if (!ContextCompactor.isContextOverflowError(last)) {
                 return produced;
             }
-            // 移除因溢出失败的尾部 ERROR 消息，确保续跑时最后一条是合法的 USER 或 TOOL_RESULT
+            // 移除因溢出失败的尾部 ERROR 助手消息：
+            // 不移除会导致 continueRun() 校验报错 "Cannot continue from ASSISTANT message"，且破坏角色交替顺序
             removeTrailingErrorMessage();
+            // 回调外层 AgentSession 执行压缩、落盘 COMPACTION 节点并刷新内存上下文
             Boolean compacted = compactAndReload.get();
             if (!Boolean.TRUE.equals(compacted)) {
+                // 若无可压缩内容（例如单条消息本身已超限），立刻放弃恢复避免空转
                 return produced;
             }
+            // 第 3 步：从断点（USER 或上一步的 TOOL_RESULT）无缝续跑，不重复追加用户提问
             produced = continueRun();
         }
         return produced;
@@ -213,6 +240,8 @@ public class Agent {
 
     /**
      * 若当前上下文最后一条是 ERROR 状态的助手消息则将其移除（用于溢出恢复前清理脏尾）。
+     *
+     * 注意：AgentSession 的落盘监听器已跳过溢出 ERROR 消息，因此这里只清理内存列表即可让内存与磁盘树末尾重新对齐。
      *
      * @return true 表示确实移除了末尾错误消息
      */

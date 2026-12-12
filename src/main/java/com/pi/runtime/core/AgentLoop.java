@@ -191,7 +191,14 @@ public class AgentLoop {
         return executeLoop(contextMessages, newMessages, config, cancelToken, emit);
     }
 
-    /** run() 与 runContinue() 共享的双层核心循环实现。 */
+    /**
+     * run() 与 runContinue() 共享的双层核心循环实现。
+     *
+     * 【重要设计边界】
+     * 本方法故意不包含“上下文压缩”和“磁盘写 JSONL”逻辑：
+     * - 落盘通过 emit(MESSAGE_END) 交给外层 AgentSession 订阅处理；
+     * - 上下文溢出时本方法直接返回 ERROR，由外层 AgentSession 压缩后调 runContinue() 无缝续跑。
+     */
     private List<AgentMessage> executeLoop(
             List<AgentMessage> contextMessages,
             List<AgentMessage> newMessages,
@@ -199,17 +206,23 @@ public class AgentLoop {
             CancelToken cancelToken,
             Consumer<AgentEvent> emit
     ) {
-
+        // 入口 run()/runContinue() 已经发射过第一次 TURN_START，所以首轮循环不再重复发射
         boolean firstTurn = true;
+        // 统计本次执行已消耗的 LLM 调用步数，用于 maxSteps 预算熔断
         int steps = 0;
+        // 记录 "工具名:排序后参数JSON" 的累计出现次数，用于识别模型陷入重复调用死循环
         Map<String, Integer> toolCallCounts = new HashMap<String, Integer>(16);
+        // 在首次调 LLM 前先捞一次 steering 队列（用户可能在任务刚启动时就已经插话）
         List<AgentMessage> pendingMessages = new ArrayList<AgentMessage>(config.getPollSteering().get());
 
-        // 外层循环：处理 follow-up 排队消息；只有内层循环准备收工时，才检查外层队列。
+        // ======================== 外层循环（Follow-Up 排队续跑） ========================
+        // 只有内层循环认为当前任务彻底做完准备停下时，才会检查 follow-up 队列。
         while (true) {
+            // 初始置为 true，确保至少进入一次内层循环发起 LLM 推理
             boolean hasMoreToolCalls = true;
 
-            // 内层循环：驱动 "调 LLM → 执行工具 → 回填观察 → 下一轮"，同时每轮优先响应 steering 中途插话。
+            // ======================== 内层循环（多轮 ToolCall + Steering 实时插话） ========================
+            // 只要上轮触发了工具调用，或者用户中途注入了 steering/follow-up 消息，就继续下一轮推理。
             while (hasMoreToolCalls || !pendingMessages.isEmpty()) {
                 // 【安全检查 1】取消令牌：用户打断后立刻优雅退出，不再发起新的 LLM/工具调用
                 if (cancelToken != null && cancelToken.isCancelled()) {
@@ -256,7 +269,7 @@ public class AgentLoop {
                 contextMessages.add(assistantMsg);
                 newMessages.add(assistantMsg);
 
-                // 模型报错或被用户中途打断：直接结束本次运行，由外层决定是否重试或压缩
+                // 模型报错（含 Context Overflow）或被用户中途打断：直接结束本次运行，由外层决定是否压缩续跑
                 if (assistantMsg.getStopReason() == AgentMessage.StopReason.ERROR
                         || assistantMsg.getStopReason() == AgentMessage.StopReason.ABORTED) {
                     emit.accept(AgentEvent.simple(AgentEvent.Type.TURN_END));
@@ -264,14 +277,15 @@ public class AgentLoop {
                     return newMessages;
                 }
 
-                // 检查模型是否发起了工具调用；若无 toolCalls，本轮内层循环结束
+                // 检查模型是否发起了工具调用；若无 toolCalls，hasMoreToolCalls 保持 false，本轮内层循环即将收工
                 List<AgentMessage.ToolCall> toolCalls = assistantMsg.getToolCalls();
                 hasMoreToolCalls = false;
 
                 if (!toolCalls.isEmpty()) {
                     List<AgentMessage> toolResults = new ArrayList<AgentMessage>(toolCalls.size());
                     if (assistantMsg.getStopReason() == AgentMessage.StopReason.LENGTH) {
-                        // 【截断保护】输出因达到 max_tokens 被截断时，工具参数可能不完整，绝不执行，直接回灌错误
+                        // 【截断保护】输出因达到 max_tokens 被截断时，工具参数 JSON 可能只吐了一半，
+                        // 整批拒绝执行并回灌 ERROR，防止用残缺参数误改文件或执行半截命令
                         for (AgentMessage.ToolCall tc : toolCalls) {
                             AgentMessage errResult = AgentMessage.toolResult(
                                     tc.getId(),
@@ -286,6 +300,7 @@ public class AgentLoop {
                             if (cancelToken != null && cancelToken.isCancelled()) {
                                 break;
                             }
+                            // 计算归一化签名（工具名 + 按键排序的参数 JSON），检测相同调用是否陷入死循环
                             String sig = toolSignature(tc);
                             Integer prev = toolCallCounts.get(sig);
                             int count = (prev == null ? 0 : prev.intValue()) + 1;
@@ -295,6 +310,7 @@ public class AgentLoop {
                                     AgentEvent.Type.TOOL_EXECUTION_START, tc.getId(), tc.getName(), sig));
                             AgentMessage result;
                             if (count >= config.getMaxIdenticalToolCalls()) {
+                                // 触发死循环熔断：不真正执行，而是回灌清晰提示逼模型换思路或总结卡点
                                 result = AgentMessage.toolResult(
                                         tc.getId(),
                                         tc.getName(),
@@ -303,6 +319,7 @@ public class AgentLoop {
                                                 + " times. Try a different approach or summarize blockers.",
                                         true);
                             } else {
+                                // 安全执行工具：缺失工具、参数校验失败或执行异常都会被包装成可读 ERROR 回灌模型
                                 result = toolRegistry.executeSafely(tc, cancelToken);
                             }
                             emit.accept(AgentEvent.tool(
@@ -311,6 +328,7 @@ public class AgentLoop {
                         }
                     }
 
+                    // 把本轮所有工具结果追加回上下文，供下一轮 LLM 观察结果后继续决策
                     for (AgentMessage result : toolResults) {
                         emit.accept(AgentEvent.message(AgentEvent.Type.MESSAGE_START, result));
                         emit.accept(AgentEvent.message(AgentEvent.Type.MESSAGE_END, result));
