@@ -12,8 +12,10 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -103,6 +105,57 @@ class ContextCompactorTest {
                 AgentMessage.user("12345678")
         );
         assertEquals(1202, ContextCompactor.estimateContextTokens(msgs));
+    }
+
+    @Test
+    void testAnalysisScratchpadStrippingAndBufferThreshold() {
+        String raw = "<analysis>\nDraft thoughts that should not enter context.\n</analysis>\n"
+                + "<summary>\n## Goal\nClean checkpoint.\n</summary>";
+        String cleaned = ContextCompactor.stripAnalysisScratchpad(raw);
+        assertEquals("## Goal\nClean checkpoint.", cleaned);
+        assertFalse(cleaned.contains("Draft thoughts"));
+
+        // 有效窗口 = 100000 - 16000 - 13000 = 71000
+        ContextCompactor.Settings withBuffer = new ContextCompactor.Settings(true, 16000, 20000, 13000);
+        assertFalse(ContextCompactor.shouldCompact(70000, 100000, withBuffer));
+        assertTrue(ContextCompactor.shouldCompact(72000, 100000, withBuffer));
+    }
+
+    @Test
+    void testPtlOnionPeelingRetriesWhenSummarizerOverflows() {
+        List<SessionEntry> entries = Arrays.asList(
+                SessionEntry.messageEntry(null, AgentMessage.user("turn 1 " + repeat("a", 80))),
+                SessionEntry.messageEntry(null, AgentMessage.assistant("reply 1",
+                        Collections.<AgentMessage.ToolCall>emptyList(), AgentMessage.StopReason.STOP, null)),
+                SessionEntry.messageEntry(null, AgentMessage.user("turn 2 " + repeat("b", 80))),
+                SessionEntry.messageEntry(null, AgentMessage.assistant("reply 2",
+                        Collections.<AgentMessage.ToolCall>emptyList(), AgentMessage.StopReason.STOP, null)),
+                SessionEntry.messageEntry(null, AgentMessage.user("turn 3 " + repeat("c", 80))),
+                SessionEntry.messageEntry(null, AgentMessage.assistant("reply 3",
+                        Collections.<AgentMessage.ToolCall>emptyList(), AgentMessage.StopReason.STOP, null))
+        );
+
+        ContextCompactor.Preparation prep = ContextCompactor.prepareCompaction(
+                entries, new ContextCompactor.Settings(true, 100, 10));
+        assertNotNull(prep);
+
+        AtomicInteger summaryCalls = new AtomicInteger(0);
+        LlmClient ptlThenOk = (req, onDelta, ct) -> {
+            int n = summaryCalls.incrementAndGet();
+            if (n == 1) {
+                return AgentMessage.assistantError(AgentMessage.StopReason.ERROR, "HTTP 400: prompt is too long");
+            }
+            return AgentMessage.assistant(
+                    "<analysis>peeled</analysis><summary>## Goal\nRecovered via PTL peel.</summary>",
+                    Collections.<AgentMessage.ToolCall>emptyList(),
+                    AgentMessage.StopReason.STOP,
+                    null);
+        };
+
+        ContextCompactor.CompactResult res =
+                ContextCompactor.compact(prep, ptlThenOk, "mock", 100, new CancelToken());
+        assertEquals(2, summaryCalls.get());
+        assertEquals("## Goal\nRecovered via PTL peel.", res.getSummary());
     }
 
     private static String repeat(String unit, int times) {

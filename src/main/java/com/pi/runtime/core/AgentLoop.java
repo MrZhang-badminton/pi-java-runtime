@@ -38,6 +38,32 @@ public class AgentLoop {
     private static final int DEFAULT_MAX_IDENTICAL_TOOL_CALLS = 3;
 
     /**
+     * 轮间上下文变换钩子（对应 Pi 原版 agent-loop.ts 的 config.transformContext）。
+     *
+     * 在每次调用大模型之前触发，上层（如 AgentSession）可在此挂载：
+     * 1. 非破坏性视图裁剪（如 Micro-Compact，返回裁剪后的新列表而不改动原始 contextMessages）；
+     * 2. 轮中全量压缩（落盘 COMPACTION 节点后，原地更新 contextMessages 并返回压缩后列表）。
+     */
+    public interface ContextTransformer {
+        /**
+         * 变换即将发往大模型的上下文消息列表。
+         *
+         * @param contextMessages 当前主循环持有的上下文列表
+         * @param cancelToken     协作式取消令牌
+         * @return 本次实际发给大模型的消息列表（不可为 null）
+         */
+        List<AgentMessage> transform(List<AgentMessage> contextMessages, CancelToken cancelToken);
+    }
+
+    /** 默认透传变换器：不做任何修改，直接返回原列表。 */
+    public static final ContextTransformer IDENTITY_TRANSFORMER = new ContextTransformer() {
+        @Override
+        public List<AgentMessage> transform(List<AgentMessage> contextMessages, CancelToken cancelToken) {
+            return contextMessages;
+        }
+    };
+
+    /**
      * 主循环运行期配置对象（不可变）。
      */
     public static final class Config {
@@ -48,17 +74,10 @@ public class AgentLoop {
         private final int maxIdenticalToolCalls;
         private final Supplier<List<AgentMessage>> pollSteering;
         private final Supplier<List<AgentMessage>> pollFollowUp;
+        private final ContextTransformer transformContext;
 
         /**
-         * 构造主循环配置。
-         *
-         * @param model                 模型标识
-         * @param systemPrompt          系统提示词
-         * @param maxSteps              单次 run 最大 LLM 步数上限
-         * @param maxTokensPerCall      单次 LLM 最大输出 token
-         * @param maxIdenticalToolCalls 相同工具+参数连续重复拦截阈值
-         * @param pollSteering          拉取中途插话消息的函数
-         * @param pollFollowUp          拉取排队续跑消息的函数
+         * 构造主循环配置（兼容不传 transformContext 的 7 参构造）。
          */
         public Config(
                 String model,
@@ -69,6 +88,32 @@ public class AgentLoop {
                 Supplier<List<AgentMessage>> pollSteering,
                 Supplier<List<AgentMessage>> pollFollowUp
         ) {
+            this(model, systemPrompt, maxSteps, maxTokensPerCall, maxIdenticalToolCalls,
+                    pollSteering, pollFollowUp, IDENTITY_TRANSFORMER);
+        }
+
+        /**
+         * 构造完整主循环配置（含轮间上下文变换钩子）。
+         *
+         * @param model                 模型标识
+         * @param systemPrompt          系统提示词
+         * @param maxSteps              单次 run 最大 LLM 步数上限
+         * @param maxTokensPerCall      单次 LLM 最大输出 token
+         * @param maxIdenticalToolCalls 相同工具+参数连续重复拦截阈值
+         * @param pollSteering          拉取中途插话消息的函数
+         * @param pollFollowUp          拉取排队续跑消息的函数
+         * @param transformContext      每次调用 LLM 前的上下文变换钩子（可为 null，默认透传）
+         */
+        public Config(
+                String model,
+                String systemPrompt,
+                int maxSteps,
+                int maxTokensPerCall,
+                int maxIdenticalToolCalls,
+                Supplier<List<AgentMessage>> pollSteering,
+                Supplier<List<AgentMessage>> pollFollowUp,
+                ContextTransformer transformContext
+        ) {
             this.model = model;
             this.systemPrompt = systemPrompt;
             this.maxSteps = maxSteps;
@@ -76,9 +121,10 @@ public class AgentLoop {
             this.maxIdenticalToolCalls = maxIdenticalToolCalls;
             this.pollSteering = pollSteering == null ? Collections::emptyList : pollSteering;
             this.pollFollowUp = pollFollowUp == null ? Collections::emptyList : pollFollowUp;
+            this.transformContext = transformContext == null ? IDENTITY_TRANSFORMER : transformContext;
         }
 
-        /** 创建默认配置（20 步上限、4096 maxTokens、相同调用 3 次熔断、无插话队列）。 */
+        /** 创建默认配置（20 步上限、4096 maxTokens、相同调用 3 次熔断、无插话队列与透传钩子）。 */
         public static Config defaults(String model, String systemPrompt) {
             return new Config(
                     model,
@@ -87,7 +133,8 @@ public class AgentLoop {
                     DEFAULT_MAX_TOKENS_PER_CALL,
                     DEFAULT_MAX_IDENTICAL_TOOL_CALLS,
                     Collections::emptyList,
-                    Collections::emptyList
+                    Collections::emptyList,
+                    IDENTITY_TRANSFORMER
             );
         }
 
@@ -117,6 +164,10 @@ public class AgentLoop {
 
         public Supplier<List<AgentMessage>> getPollFollowUp() {
             return pollFollowUp;
+        }
+
+        public ContextTransformer getTransformContext() {
+            return transformContext;
         }
     }
 
@@ -357,17 +408,23 @@ public class AgentLoop {
         return newMessages;
     }
 
-    /** 构造统一 LlmRequest 并发起一次流式调用，实时发射 MESSAGE_START / MESSAGE_UPDATE / MESSAGE_END。 */
+    /** 构造统一 LlmRequest 并发起一次流式调用，调用前先过 transformContext 钩子。 */
     private AgentMessage streamAssistantResponse(
             List<AgentMessage> contextMessages,
             Config config,
             CancelToken cancelToken,
             Consumer<AgentEvent> emit
     ) {
+        // 对应 Pi 原版 agent-loop.ts:297：每次发给大模型前先经过上层上下文治理钩子
+        List<AgentMessage> llmMessages = config.getTransformContext().transform(contextMessages, cancelToken);
+        if (llmMessages == null) {
+            llmMessages = contextMessages;
+        }
+
         LlmClient.LlmRequest req = new LlmClient.LlmRequest(
                 config.getModel(),
                 config.getSystemPrompt(),
-                new ArrayList<AgentMessage>(contextMessages),
+                new ArrayList<AgentMessage>(llmMessages),
                 toolRegistry.specs(),
                 config.getMaxTokensPerCall(),
                 false

@@ -1,6 +1,7 @@
 package com.pi.runtime.cli;
 
 import com.pi.runtime.compaction.ContextCompactor;
+import com.pi.runtime.compaction.MicroCompactor;
 import com.pi.runtime.core.AgentSession;
 import com.pi.runtime.llm.ModelRegistry;
 import com.pi.runtime.llm.ModelSpec;
@@ -79,9 +80,11 @@ public final class PiCliApp {
                 tools,
                 sessionManager,
                 ContextCompactor.Settings.defaults(),
+                MicroCompactor.Settings.defaults(),
                 activeModel.qualifiedId(),
                 DEFAULT_SYSTEM_PROMPT,
-                config.resolveContextWindow(activeModel.getContextWindow())
+                config.resolveContextWindow(activeModel.getContextWindow()),
+                config.getWorkspace()
         );
         session.subscribe(renderer);
 

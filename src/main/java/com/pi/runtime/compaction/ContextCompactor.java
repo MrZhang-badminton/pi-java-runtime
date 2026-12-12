@@ -32,17 +32,27 @@ import java.util.Set;
 public final class ContextCompactor {
 
     private static final int DEFAULT_RESERVE_TOKENS = 16384;
+    /** 触发自动压缩的前置缓冲 Token 数（参考 Claude Code AUTOCOMPACT_BUFFER_TOKENS = 13000） */
+    private static final int DEFAULT_BUFFER_TOKENS = 13000;
     private static final int DEFAULT_KEEP_RECENT_TOKENS = 20000;
     private static final double CHARS_PER_TOKEN = 4.0D;
     private static final int MIN_SUMMARY_TOKENS = 512;
     private static final double SUMMARY_RESERVE_RATIO = 0.8D;
+    /** 摘要请求本身报 Prompt Too Long 时的最大“剥洋葱”重试次数（参考 Claude Code CC-1180） */
+    private static final int MAX_PTL_RETRIES = 3;
+    /** 每次 PTL 剥洋葱丢弃最旧消息的比例（20%） */
+    private static final double PTL_DROP_RATIO = 0.2D;
+    private static final String ANALYSIS_OPEN_TAG = "<analysis>";
+    private static final String ANALYSIS_CLOSE_TAG = "</analysis>";
+    private static final String SUMMARY_OPEN_TAG = "<summary>";
+    private static final String SUMMARY_CLOSE_TAG = "</summary>";
 
     private static final String SUMMARIZATION_SYSTEM_PROMPT =
-            "You are a context summarization assistant. Produce ONLY the structured checkpoint summary. "
-                    + "Do NOT continue the conversation.";
+            "You are a context summarization assistant. Do NOT call any tools and do NOT continue the conversation. "
+                    + "First think briefly inside <analysis>...</analysis>, then output ONLY the final checkpoint inside <summary>...</summary>.";
 
     private static final String SUMMARIZATION_PROMPT =
-            "Summarize the conversation above into this EXACT structured format:\n"
+            "Summarize the conversation above into this EXACT structured format inside <summary>...</summary>:\n"
                     + "## Goal\n"
                     + "## Constraints & Preferences\n"
                     + "## Progress (Done / In Progress / Blocked)\n"
@@ -53,6 +63,7 @@ public final class ContextCompactor {
 
     private static final String UPDATE_SUMMARIZATION_PROMPT =
             "Update the existing summary inside <previous-summary> with the NEW conversation messages above.\n"
+                    + "Output the updated checkpoint inside <summary>...</summary>. "
                     + "Preserve previous decisions/paths, move completed items to Done, and keep the EXACT 6-section format.";
 
     private static final String TURN_PREFIX_PROMPT =
@@ -70,16 +81,31 @@ public final class ContextCompactor {
         private final boolean enabled;
         private final int reserveTokens;
         private final int keepRecentTokens;
+        private final int bufferTokens;
 
+        /** 兼容 3 参构造（bufferTokens 默认为 0，便于单测精确控制阈值）。 */
         public Settings(boolean enabled, int reserveTokens, int keepRecentTokens) {
-            this.enabled = enabled;
-            this.reserveTokens = reserveTokens;
-            this.keepRecentTokens = keepRecentTokens;
+            this(enabled, reserveTokens, keepRecentTokens, 0);
         }
 
-        /** 默认配置：开启压缩、预留 16384 tokens、保留近期 20000 tokens 原文。 */
+        /**
+         * 构造完整压缩配置（含有效窗口缓冲 bufferTokens）。
+         *
+         * @param enabled          是否启用自动压缩
+         * @param reserveTokens    为摘要输出预留的 Token 空间
+         * @param keepRecentTokens 压缩后原文保留的近期 Token 预算
+         * @param bufferTokens     提前触发自动压缩的安全缓冲 Token 数
+         */
+        public Settings(boolean enabled, int reserveTokens, int keepRecentTokens, int bufferTokens) {
+            this.enabled = enabled;
+            this.reserveTokens = Math.max(0, reserveTokens);
+            this.keepRecentTokens = Math.max(0, keepRecentTokens);
+            this.bufferTokens = Math.max(0, bufferTokens);
+        }
+
+        /** 默认配置：开启压缩、预留 16384 tokens、缓冲 13000 tokens、保留近期 20000 tokens 原文。 */
         public static Settings defaults() {
-            return new Settings(true, DEFAULT_RESERVE_TOKENS, DEFAULT_KEEP_RECENT_TOKENS);
+            return new Settings(true, DEFAULT_RESERVE_TOKENS, DEFAULT_KEEP_RECENT_TOKENS, DEFAULT_BUFFER_TOKENS);
         }
 
         public boolean isEnabled() {
@@ -92,6 +118,10 @@ public final class ContextCompactor {
 
         public int getKeepRecentTokens() {
             return keepRecentTokens;
+        }
+
+        public int getBufferTokens() {
+            return bufferTokens;
         }
     }
 
@@ -280,6 +310,7 @@ public final class ContextCompactor {
 
     /**
      * 判断当前上下文是否已超过触发自动压缩的安全水位线。
+     * 有效阈值 = contextWindow - reserveTokens - bufferTokens（参考 Claude Code 有效窗口双扣减设计）。
      *
      * @param contextTokens 当前估算 Token 数
      * @param contextWindow 模型上下文窗口大小
@@ -287,7 +318,11 @@ public final class ContextCompactor {
      * @return true 表示需要触发压缩
      */
     public static boolean shouldCompact(int contextTokens, int contextWindow, Settings settings) {
-        return settings.isEnabled() && contextTokens > contextWindow - settings.getReserveTokens();
+        if (settings == null || !settings.isEnabled()) {
+            return false;
+        }
+        int effectiveLimit = Math.max(0, contextWindow - settings.getReserveTokens() - settings.getBufferTokens());
+        return contextTokens > effectiveLimit;
     }
 
     /**
@@ -520,7 +555,12 @@ public final class ContextCompactor {
         );
     }
 
-    /** 调用 LLM 生成（或增量更新）6 段式历史摘要；显式传 disableCache=true 避免污染主会话缓存。 */
+    /**
+     * 调用 LLM 生成（或增量更新）6 段式历史摘要；
+     * 内置两项 Claude Code 增强机制：
+     * 1. PTL 剥洋葱降级：若摘要请求本身报 Context Overflow，按安全切点每次剥离最旧 20% 消息重试（最多 3 次）；
+     * 2. 草稿剥离：自动剥离模型输出的 &lt;analysis&gt; 思考草稿，只保留 &lt;summary&gt; 高密度正文。
+     */
     private static String callSummarizer(
             LlmClient llmClient,
             String model,
@@ -529,28 +569,92 @@ public final class ContextCompactor {
             int maxTokens,
             CancelToken cancelToken
     ) {
-        StringBuilder sb = new StringBuilder();
-        sb.append("<conversation>\n").append(serializeConversation(messages)).append("\n</conversation>\n\n");
-        if (previousSummary != null && !previousSummary.trim().isEmpty()) {
-            sb.append("<previous-summary>\n").append(previousSummary).append("\n</previous-summary>\n\n");
-            sb.append(UPDATE_SUMMARIZATION_PROMPT);
-        } else {
-            sb.append(SUMMARIZATION_PROMPT);
-        }
-        LlmClient.LlmRequest req = new LlmClient.LlmRequest(
-                model,
-                SUMMARIZATION_SYSTEM_PROMPT,
-                Collections.singletonList(AgentMessage.user(sb.toString())),
-                Collections.<LlmClient.ToolSpec>emptyList(),
-                maxTokens,
-                true
-        );
-        AgentMessage resp = llmClient.stream(req, null, cancelToken);
-        if (resp.getStopReason() == AgentMessage.StopReason.ERROR
-                || resp.getStopReason() == AgentMessage.StopReason.ABORTED) {
+        List<AgentMessage> candidate = new ArrayList<AgentMessage>(messages);
+        for (int ptlAttempt = 0; ptlAttempt <= MAX_PTL_RETRIES; ptlAttempt++) {
+            StringBuilder sb = new StringBuilder();
+            sb.append("<conversation>\n").append(serializeConversation(candidate)).append("\n</conversation>\n\n");
+            if (previousSummary != null && !previousSummary.trim().isEmpty()) {
+                sb.append("<previous-summary>\n").append(previousSummary).append("\n</previous-summary>\n\n");
+                sb.append(UPDATE_SUMMARIZATION_PROMPT);
+            } else {
+                sb.append(SUMMARIZATION_PROMPT);
+            }
+            LlmClient.LlmRequest req = new LlmClient.LlmRequest(
+                    model,
+                    SUMMARIZATION_SYSTEM_PROMPT,
+                    Collections.singletonList(AgentMessage.user(sb.toString())),
+                    Collections.<LlmClient.ToolSpec>emptyList(),
+                    maxTokens,
+                    true
+            );
+            AgentMessage resp = llmClient.stream(req, null, cancelToken);
+            if (resp.getStopReason() != AgentMessage.StopReason.ERROR
+                    && resp.getStopReason() != AgentMessage.StopReason.ABORTED) {
+                return stripAnalysisScratchpad(resp.getText());
+            }
+            // 若摘要请求本身因 Prompt Too Long 失败且仍有剥洋葱额度，丢弃最旧 20% 后重试
+            if (isContextOverflowError(resp) && ptlAttempt < MAX_PTL_RETRIES) {
+                List<AgentMessage> trimmed = truncateHeadForPtlRetry(candidate);
+                if (trimmed != null && trimmed.size() < candidate.size()) {
+                    candidate = trimmed;
+                    continue;
+                }
+            }
             throw new RuntimeException("Compaction summarization failed: " + resp.getErrorMessage());
         }
-        return resp.getText();
+        throw new RuntimeException("Compaction summarization failed after PTL retries.");
+    }
+
+    /**
+     * PTL（Prompt Too Long）剥洋葱降级：按安全切点（绝不切在 TOOL_RESULT 上）丢弃最旧的约 20% 消息。
+     *
+     * @param messages 待摘要消息列表
+     * @return 截断头部后的子列表；若已无法继续安全截断则返回 null
+     */
+    static List<AgentMessage> truncateHeadForPtlRetry(List<AgentMessage> messages) {
+        if (messages == null || messages.size() <= 1) {
+            return null;
+        }
+        int targetDrop = Math.max(1, (int) Math.ceil(messages.size() * PTL_DROP_RATIO));
+        List<Integer> validCuts = findValidCutPoints(messages);
+        int chosenCut = -1;
+        for (Integer cut : validCuts) {
+            if (cut.intValue() >= targetDrop && cut.intValue() < messages.size()) {
+                chosenCut = cut.intValue();
+                break;
+            }
+        }
+        if (chosenCut <= 0) {
+            return null;
+        }
+        return new ArrayList<AgentMessage>(messages.subList(chosenCut, messages.size()));
+    }
+
+    /**
+     * 剥离摘要回复中的 &lt;analysis&gt;...&lt;/analysis&gt; 思考草稿，优先提取 &lt;summary&gt;...&lt;/summary&gt; 正文
+     * （参考 Claude Code prompt.ts，避免草稿占用后续每轮上下文窗口）。
+     *
+     * @param raw 模型原始输出文本
+     * @return 清理后的纯摘要正文
+     */
+    public static String stripAnalysisScratchpad(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        String cleaned = raw;
+        // 1. 移除 <analysis>...</analysis> 草稿块
+        int aStart = cleaned.indexOf(ANALYSIS_OPEN_TAG);
+        int aEnd = cleaned.indexOf(ANALYSIS_CLOSE_TAG);
+        if (aStart >= 0 && aEnd > aStart) {
+            cleaned = (cleaned.substring(0, aStart) + cleaned.substring(aEnd + ANALYSIS_CLOSE_TAG.length())).trim();
+        }
+        // 2. 若包含 <summary>...</summary> 标签，则提取标签内部内容
+        int sStart = cleaned.indexOf(SUMMARY_OPEN_TAG);
+        int sEnd = cleaned.indexOf(SUMMARY_CLOSE_TAG);
+        if (sStart >= 0 && sEnd > sStart) {
+            return cleaned.substring(sStart + SUMMARY_OPEN_TAG.length(), sEnd).trim();
+        }
+        return cleaned.trim();
     }
 
     /** 调用 LLM 单独总结 Split Turn 被切掉的当前轮前半段。 */

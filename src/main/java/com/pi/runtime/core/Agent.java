@@ -53,6 +53,8 @@ public class Agent {
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private volatile CancelToken activeCancelToken;
+    /** 每次调 LLM 前的上下文变换钩子（供上层 AgentSession 挂载 Micro-Compact 与轮中 Auto-Compact） */
+    private volatile AgentLoop.ContextTransformer contextTransformer = AgentLoop.IDENTITY_TRANSFORMER;
 
     /**
      * 使用默认步数与 Token 上限构造 Agent。
@@ -138,7 +140,7 @@ public class Agent {
         CancelToken token = new CancelToken();
         this.activeCancelToken = token;
         try {
-            // 把当前模型、步数预算、以及两个并发队列的排空函数打包成不可变 Config 交给内核循环
+            // 把当前模型、步数预算、并发队列排空函数与轮间上下文变换钩子打包成不可变 Config
             AgentLoop.Config config = new AgentLoop.Config(
                     model,
                     systemPrompt,
@@ -146,7 +148,8 @@ public class Agent {
                     maxTokensPerCall,
                     DEFAULT_MAX_IDENTICAL_TOOL_CALLS,
                     () -> drainQueue(steeringQueue),
-                    () -> drainQueue(followUpQueue)
+                    () -> drainQueue(followUpQueue),
+                    contextTransformer
             );
             return loop.run(messages, inputMessages, config, token, this::emit);
         } finally {
@@ -180,7 +183,8 @@ public class Agent {
                     maxTokensPerCall,
                     DEFAULT_MAX_IDENTICAL_TOOL_CALLS,
                     () -> drainQueue(steeringQueue),
-                    () -> drainQueue(followUpQueue)
+                    () -> drainQueue(followUpQueue),
+                    contextTransformer
             );
             // 与 prompt() 的唯一区别：走 loop.runContinue()，直接复用当前 messages 而不追加新 USER 消息
             return loop.runContinue(messages, config, token, this::emit);
@@ -284,6 +288,17 @@ public class Agent {
         if (token != null) {
             token.cancel();
         }
+    }
+
+    /**
+     * 设置轮间上下文变换钩子（在每次 LLM 调用前触发，对齐 Pi 原版 transformContext）。
+     *
+     * @param contextTransformer 上下文变换器（传 null 时恢复默认透传）
+     */
+    public void setContextTransformer(AgentLoop.ContextTransformer contextTransformer) {
+        this.contextTransformer = contextTransformer == null
+                ? AgentLoop.IDENTITY_TRANSFORMER
+                : contextTransformer;
     }
 
     public String getModel() {
