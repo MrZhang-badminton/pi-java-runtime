@@ -403,7 +403,7 @@ public final class PiCliApp {
                             AgentMessage.StopReason.TOOL_USE,
                             new AgentMessage.Usage(200, 40, 100, 0, 340));
                 }
-                String answer = "已读完 pom.xml：这是基于 Java 的 pi-java-runtime 工程，仅依赖 Jackson 和 JUnit 5。";
+                String answer = "已读完 pom.xml：这是基于 Java 的 pi-java-runtime 工程，仅依赖 Fastjson2 和 JUnit 5。";
                 if (onDelta != null) {
                     for (int i = 0; i < answer.length(); i++) {
                         onDelta.accept(String.valueOf(answer.charAt(i)));

@@ -1,6 +1,6 @@
 package com.pi.runtime.session;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import com.alibaba.fastjson2.JSON;
 import com.pi.runtime.model.AgentMessage;
 
 import java.io.IOException;
@@ -26,8 +26,6 @@ import java.util.Map;
  */
 public class TreeSessionManager {
 
-    private static final ObjectMapper MAPPER = new ObjectMapper();
-
     private final Path jsonlFile;
     private final Map<String, SessionEntry> entriesById = new LinkedHashMap<String, SessionEntry>();
     private String activeLeafId;
@@ -52,7 +50,7 @@ public class TreeSessionManager {
             if (line == null || line.trim().isEmpty()) {
                 continue;
             }
-            SessionEntry entry = MAPPER.readValue(line, SessionEntry.class);
+            SessionEntry entry = JSON.parseObject(line, SessionEntry.class);
             entriesById.put(entry.getId(), entry);
             activeLeafId = entry.getId();
         }
@@ -102,7 +100,7 @@ public class TreeSessionManager {
                 if (jsonlFile.getParent() != null) {
                     Files.createDirectories(jsonlFile.getParent());
                 }
-                String json = MAPPER.writeValueAsString(entry) + "\n";
+                String json = JSON.toJSONString(entry) + "\n";
                 Files.write(
                         jsonlFile,
                         json.getBytes(StandardCharsets.UTF_8),

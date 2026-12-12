@@ -1,7 +1,5 @@
 package com.pi.runtime.model;
 
-import com.fasterxml.jackson.annotation.JsonInclude;
-
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -17,7 +15,6 @@ import java.util.Map;
  *
  * @author pi-java-runtime
  */
-@JsonInclude(JsonInclude.Include.NON_NULL)
 public class AgentMessage {
 
     /** 消息角色枚举 */
@@ -48,9 +45,8 @@ public class AgentMessage {
 
     /**
      * 助手消息中携带的单个工具调用请求。
-     * 提供无参构造与标准 getter/setter，保证 Jackson 序列化/反序列化完全兼容。
+     * 提供无参构造与标准 getter/setter，保证 Fastjson2 序列化/反序列化完全兼容。
      */
-    @JsonInclude(JsonInclude.Include.NON_NULL)
     public static class ToolCall {
         private String id;
         private String name;
@@ -93,7 +89,6 @@ public class AgentMessage {
     /**
      * 单次大模型调用的 Token 消耗统计（供 ContextCompactor 做真实 Token 估算）。
      */
-    @JsonInclude(JsonInclude.Include.NON_NULL)
     public static class Usage {
         private int inputTokens;
         private int outputTokens;

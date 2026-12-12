@@ -1,8 +1,9 @@
 package com.pi.runtime.llm;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import com.alibaba.fastjson2.JSON;
+import com.alibaba.fastjson2.JSONArray;
+import com.alibaba.fastjson2.JSONObject;
+import com.alibaba.fastjson2.TypeReference;
 import com.pi.runtime.model.AgentMessage;
 import com.pi.runtime.model.CancelToken;
 
@@ -39,7 +40,6 @@ import java.util.function.Consumer;
  */
 public class OpenAiCompletionsAdapter implements ProviderAdapter {
 
-    private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final int HTTP_ERROR_THRESHOLD = 400;
     private static final String SSE_DATA_PREFIX = "data:";
     private static final String SSE_DONE_MARKER = "[DONE]";
@@ -76,7 +76,7 @@ public class OpenAiCompletionsAdapter implements ProviderAdapter {
 
         try {
             Map<String, Object> body = buildRequestBody(model, request);
-            String jsonBody = MAPPER.writeValueAsString(body);
+            String jsonBody = JSON.toJSONString(body);
 
             // 规范化 URL：兼容用户配置末尾带 '/' 或已包含 '/chat/completions' 的情况
             String baseUrl = model.getBaseUrl().endsWith("/")
@@ -201,7 +201,7 @@ public class OpenAiCompletionsAdapter implements ProviderAdapter {
                     for (AgentMessage.ToolCall tc : msg.getToolCalls()) {
                         String argsJson;
                         try {
-                            argsJson = MAPPER.writeValueAsString(tc.getArguments());
+                            argsJson = JSON.toJSONString(tc.getArguments());
                         } catch (Exception e) {
                             argsJson = "{}";
                         }
@@ -270,37 +270,43 @@ public class OpenAiCompletionsAdapter implements ProviderAdapter {
                     continue;
                 }
 
-                JsonNode root = MAPPER.readTree(payload);
+                JSONObject root = JSON.parseObject(payload);
+                if (root == null) {
+                    continue;
+                }
 
                 // 解析 Token 用量（通常出现在流式最后一条 choices 为空的 chunk 中）
-                JsonNode usageNode = root.get("usage");
-                if (usageNode != null && !usageNode.isNull()) {
-                    int prompt = usageNode.path("prompt_tokens").asInt(0);
-                    int completion = usageNode.path("completion_tokens").asInt(0);
-                    int total = usageNode.path("total_tokens").asInt(prompt + completion);
-                    int cached = usageNode.path("prompt_tokens_details").path("cached_tokens").asInt(0);
+                JSONObject usageNode = root.getJSONObject("usage");
+                if (usageNode != null) {
+                    int prompt = usageNode.getIntValue("prompt_tokens", 0);
+                    int completion = usageNode.getIntValue("completion_tokens", 0);
+                    int total = usageNode.getIntValue("total_tokens", prompt + completion);
+                    JSONObject promptDetails = usageNode.getJSONObject("prompt_tokens_details");
+                    int cached = promptDetails != null ? promptDetails.getIntValue("cached_tokens", 0) : 0;
                     usage = new AgentMessage.Usage(prompt - cached, completion, cached, 0, total);
                 }
 
-                JsonNode choices = root.get("choices");
-                if (choices == null || !choices.isArray() || choices.size() == 0) {
+                JSONArray choices = root.getJSONArray("choices");
+                if (choices == null || choices.isEmpty()) {
                     continue;
                 }
-                JsonNode choice = choices.get(0);
-                JsonNode finishReason = choice.get("finish_reason");
-                if (finishReason != null && !finishReason.isNull()) {
-                    stopReason = mapFinishReason(finishReason.asText());
+                JSONObject choice = choices.getJSONObject(0);
+                if (choice == null) {
+                    continue;
+                }
+                String finishReason = choice.getString("finish_reason");
+                if (finishReason != null) {
+                    stopReason = mapFinishReason(finishReason);
                 }
 
-                JsonNode delta = choice.get("delta");
-                if (delta == null || delta.isNull()) {
+                JSONObject delta = choice.getJSONObject("delta");
+                if (delta == null) {
                     continue;
                 }
 
                 // 1. 增量文本：累加并实时回调给 CLI 打印
-                JsonNode content = delta.get("content");
-                if (content != null && !content.isNull()) {
-                    String piece = content.asText();
+                String piece = delta.getString("content");
+                if (piece != null) {
                     fullText.append(piece);
                     if (onTextDelta != null) {
                         onTextDelta.accept(piece);
@@ -308,26 +314,33 @@ public class OpenAiCompletionsAdapter implements ProviderAdapter {
                 }
 
                 // 2. 增量工具调用：按 index 分别拼接 id、函数名与 JSON 参数片段
-                JsonNode deltaTools = delta.get("tool_calls");
-                if (deltaTools != null && deltaTools.isArray()) {
-                    for (JsonNode tcNode : deltaTools) {
-                        int idx = tcNode.path("index").asInt(0);
+                JSONArray deltaTools = delta.getJSONArray("tool_calls");
+                if (deltaTools != null) {
+                    for (int i = 0; i < deltaTools.size(); i++) {
+                        JSONObject tcNode = deltaTools.getJSONObject(i);
+                        if (tcNode == null) {
+                            continue;
+                        }
+                        int idx = tcNode.getIntValue("index", 0);
                         Integer key = Integer.valueOf(idx);
                         ToolCallAccumulator acc = toolAccumulators.get(key);
                         if (acc == null) {
                             acc = new ToolCallAccumulator();
                             toolAccumulators.put(key, acc);
                         }
-                        if (tcNode.hasNonNull("id")) {
-                            acc.id = tcNode.get("id").asText();
+                        String tcId = tcNode.getString("id");
+                        if (tcId != null) {
+                            acc.id = tcId;
                         }
-                        JsonNode fn = tcNode.get("function");
+                        JSONObject fn = tcNode.getJSONObject("function");
                         if (fn != null) {
-                            if (fn.hasNonNull("name")) {
-                                acc.name += fn.get("name").asText();
+                            String fnName = fn.getString("name");
+                            if (fnName != null) {
+                                acc.name += fnName;
                             }
-                            if (fn.hasNonNull("arguments")) {
-                                acc.args.append(fn.get("arguments").asText());
+                            String fnArgs = fn.getString("arguments");
+                            if (fnArgs != null) {
+                                acc.args.append(fnArgs);
                             }
                         }
                     }
@@ -342,7 +355,8 @@ public class OpenAiCompletionsAdapter implements ProviderAdapter {
             String rawArgs = acc.args.toString().trim();
             if (!rawArgs.isEmpty()) {
                 try {
-                    parsedArgs = MAPPER.readValue(rawArgs, new TypeReference<Map<String, Object>>() {});
+                    Map<String, Object> parsed = JSON.parseObject(rawArgs, new TypeReference<Map<String, Object>>() {});
+                    parsedArgs = parsed != null ? parsed : Collections.<String, Object>emptyMap();
                 } catch (Exception e) {
                     Map<String, Object> fallback = new LinkedHashMap<String, Object>(2);
                     fallback.put("_raw", rawArgs);

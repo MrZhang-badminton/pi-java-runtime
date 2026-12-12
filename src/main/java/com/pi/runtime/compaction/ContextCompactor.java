@@ -1,6 +1,6 @@
 package com.pi.runtime.compaction;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import com.alibaba.fastjson2.JSON;
 import com.pi.runtime.llm.LlmClient;
 import com.pi.runtime.model.AgentMessage;
 import com.pi.runtime.model.CancelToken;
@@ -30,7 +30,6 @@ import java.util.Set;
  */
 public final class ContextCompactor {
 
-    private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final int DEFAULT_RESERVE_TOKENS = 16384;
     private static final int DEFAULT_KEEP_RECENT_TOKENS = 20000;
     private static final double CHARS_PER_TOKEN = 4.0D;
@@ -241,7 +240,7 @@ public final class ContextCompactor {
         for (AgentMessage.ToolCall tc : msg.getToolCalls()) {
             chars += tc.getName().length();
             try {
-                chars += MAPPER.writeValueAsString(tc.getArguments()).length();
+                chars += JSON.toJSONString(tc.getArguments()).length();
             } catch (Exception ignored) {
                 // 估算阶段忽略偶发序列化失败，不影响主流程
             }

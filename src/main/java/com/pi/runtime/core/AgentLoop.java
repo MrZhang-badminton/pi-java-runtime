@@ -1,6 +1,6 @@
 package com.pi.runtime.core;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import com.alibaba.fastjson2.JSON;
 import com.pi.runtime.llm.LlmClient;
 import com.pi.runtime.model.AgentEvent;
 import com.pi.runtime.model.AgentMessage;
@@ -33,7 +33,6 @@ import java.util.function.Supplier;
  */
 public class AgentLoop {
 
-    private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final int DEFAULT_MAX_STEPS = 20;
     private static final int DEFAULT_MAX_TOKENS_PER_CALL = 4096;
     private static final int DEFAULT_MAX_IDENTICAL_TOOL_CALLS = 3;
@@ -325,7 +324,7 @@ public class AgentLoop {
             Map<String, Object> sorted = tc.getArguments() == null
                     ? Collections.<String, Object>emptyMap()
                     : new TreeMap<String, Object>(tc.getArguments());
-            return tc.getName() + ":" + MAPPER.writeValueAsString(sorted);
+            return tc.getName() + ":" + JSON.toJSONString(sorted);
         } catch (Exception e) {
             return tc.getName() + ":" + String.valueOf(tc.getArguments());
         }

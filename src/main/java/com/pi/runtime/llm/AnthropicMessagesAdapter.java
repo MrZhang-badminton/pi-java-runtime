@@ -1,8 +1,8 @@
 package com.pi.runtime.llm;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import com.alibaba.fastjson2.JSON;
+import com.alibaba.fastjson2.JSONObject;
+import com.alibaba.fastjson2.TypeReference;
 import com.pi.runtime.model.AgentMessage;
 import com.pi.runtime.model.CancelToken;
 
@@ -40,7 +40,6 @@ import java.util.function.Consumer;
  */
 public class AnthropicMessagesAdapter implements ProviderAdapter {
 
-    private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final String ANTHROPIC_VERSION = "2023-06-01";
     private static final int HTTP_ERROR_THRESHOLD = 400;
     private static final String SSE_DATA_PREFIX = "data:";
@@ -77,7 +76,7 @@ public class AnthropicMessagesAdapter implements ProviderAdapter {
 
         try {
             Map<String, Object> body = buildRequestBody(model, request);
-            String jsonBody = MAPPER.writeValueAsString(body);
+            String jsonBody = JSON.toJSONString(body);
 
             String endpoint = normalizeMessagesEndpoint(model.getBaseUrl());
             HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
@@ -306,33 +305,42 @@ public class AnthropicMessagesAdapter implements ProviderAdapter {
                     continue;
                 }
 
-                JsonNode root = MAPPER.readTree(payload);
-                String type = root.path("type").asText("");
+                JSONObject root = JSON.parseObject(payload);
+                if (root == null) {
+                    continue;
+                }
+                String type = root.getString("type");
                 if ("message_start".equals(type)) {
                     // 输入侧 Token（含缓存命中/写入）在流开始时一次性下发
-                    JsonNode u = root.path("message").path("usage");
-                    if (u.isObject()) {
-                        inputTokens = u.path("input_tokens").asInt(inputTokens);
-                        cacheReadTokens = u.path("cache_read_input_tokens").asInt(cacheReadTokens);
-                        cacheWriteTokens = u.path("cache_creation_input_tokens").asInt(cacheWriteTokens);
+                    JSONObject messageObj = root.getJSONObject("message");
+                    JSONObject u = messageObj != null ? messageObj.getJSONObject("usage") : null;
+                    if (u != null) {
+                        inputTokens = u.getIntValue("input_tokens", inputTokens);
+                        cacheReadTokens = u.getIntValue("cache_read_input_tokens", cacheReadTokens);
+                        cacheWriteTokens = u.getIntValue("cache_creation_input_tokens", cacheWriteTokens);
                     }
                 } else if ("content_block_start".equals(type)) {
                     // 每个新内容块都有唯一 index；若类型是 tool_use，先记录 id 与 name
-                    int idx = root.path("index").asInt(0);
-                    JsonNode cb = root.path("content_block");
-                    if ("tool_use".equals(cb.path("type").asText())) {
+                    int idx = root.getIntValue("index", 0);
+                    JSONObject cb = root.getJSONObject("content_block");
+                    if (cb != null && "tool_use".equals(cb.getString("type"))) {
                         ToolCallAccumulator acc = new ToolCallAccumulator();
-                        acc.id = cb.path("id").asText("toolu_" + idx);
-                        acc.name = cb.path("name").asText("");
+                        String idVal = cb.getString("id");
+                        acc.id = idVal != null ? idVal : ("toolu_" + idx);
+                        String nameVal = cb.getString("name");
+                        acc.name = nameVal != null ? nameVal : "";
                         toolAccumulators.put(Integer.valueOf(idx), acc);
                     }
                 } else if ("content_block_delta".equals(type)) {
-                    int idx = root.path("index").asInt(0);
-                    JsonNode delta = root.path("delta");
-                    String deltaType = delta.path("type").asText("");
+                    int idx = root.getIntValue("index", 0);
+                    JSONObject delta = root.getJSONObject("delta");
+                    if (delta == null) {
+                        continue;
+                    }
+                    String deltaType = delta.getString("type");
                     if ("text_delta".equals(deltaType)) {
-                        String deltaText = delta.path("text").asText("");
-                        if (!deltaText.isEmpty()) {
+                        String deltaText = delta.getString("text");
+                        if (deltaText != null && !deltaText.isEmpty()) {
                             textBuilder.append(deltaText);
                             if (onTextDelta != null) {
                                 onTextDelta.accept(deltaText);
@@ -341,23 +349,27 @@ public class AnthropicMessagesAdapter implements ProviderAdapter {
                     } else if ("input_json_delta".equals(deltaType)) {
                         // 工具调用的 JSON 参数通过 partial_json 分片流式下发，按 index 拼接
                         ToolCallAccumulator acc = toolAccumulators.get(Integer.valueOf(idx));
-                        if (acc != null) {
-                            acc.argumentsJson.append(delta.path("partial_json").asText(""));
+                        String partial = delta.getString("partial_json");
+                        if (acc != null && partial != null) {
+                            acc.argumentsJson.append(partial);
                         }
                     }
                 } else if ("message_delta".equals(type)) {
                     // 流结束前下发最终 stop_reason 与累计 output_tokens
-                    JsonNode delta = root.path("delta");
-                    if (delta.hasNonNull("stop_reason")) {
-                        stopReasonRaw = delta.get("stop_reason").asText();
+                    JSONObject delta = root.getJSONObject("delta");
+                    if (delta != null && delta.getString("stop_reason") != null) {
+                        stopReasonRaw = delta.getString("stop_reason");
                     }
-                    JsonNode u = root.path("usage");
-                    if (u.isObject() && u.has("output_tokens")) {
-                        outputTokens = u.path("output_tokens").asInt(outputTokens);
+                    JSONObject u = root.getJSONObject("usage");
+                    if (u != null && u.containsKey("output_tokens")) {
+                        outputTokens = u.getIntValue("output_tokens", outputTokens);
                     }
                 } else if ("error".equals(type)) {
                     // 流中错误事件（如 overloaded_error）直接包装为 ERROR 返回，交由 RetryPolicy 判断是否重试
-                    String msg = root.path("error").path("message").asText(payload);
+                    JSONObject errObj = root.getJSONObject("error");
+                    String msg = (errObj != null && errObj.getString("message") != null)
+                            ? errObj.getString("message")
+                            : payload;
                     return AgentMessage.assistantError(AgentMessage.StopReason.ERROR, "Anthropic error: " + msg);
                 }
             }
@@ -383,7 +395,8 @@ public class AnthropicMessagesAdapter implements ProviderAdapter {
             return Collections.emptyMap();
         }
         try {
-            return MAPPER.readValue(rawJson, new TypeReference<Map<String, Object>>() {});
+            Map<String, Object> parsed = JSON.parseObject(rawJson, new TypeReference<Map<String, Object>>() {});
+            return parsed != null ? parsed : Collections.<String, Object>emptyMap();
         } catch (Exception e) {
             return Collections.<String, Object>singletonMap("_raw_malformed_json", rawJson);
         }

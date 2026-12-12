@@ -1,6 +1,5 @@
 package com.pi.runtime.session;
 
-import com.fasterxml.jackson.annotation.JsonInclude;
 import com.pi.runtime.model.AgentMessage;
 
 import java.util.Collections;
@@ -12,7 +11,6 @@ import java.util.UUID;
  *
  * @author pi-java-runtime
  */
-@JsonInclude(JsonInclude.Include.NON_NULL)
 public class SessionEntry {
 
     /** 截断 UUID 生成短节点 ID 的长度 */

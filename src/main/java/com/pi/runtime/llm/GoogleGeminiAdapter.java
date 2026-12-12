@@ -1,8 +1,9 @@
 package com.pi.runtime.llm;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import com.alibaba.fastjson2.JSON;
+import com.alibaba.fastjson2.JSONArray;
+import com.alibaba.fastjson2.JSONObject;
+import com.alibaba.fastjson2.TypeReference;
 import com.pi.runtime.model.AgentMessage;
 import com.pi.runtime.model.CancelToken;
 
@@ -37,7 +38,6 @@ import java.util.function.Consumer;
  */
 public class GoogleGeminiAdapter implements ProviderAdapter {
 
-    private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final int HTTP_ERROR_THRESHOLD = 400;
     private static final String SSE_DATA_PREFIX = "data:";
     private static final String SSE_DONE_MARKER = "[DONE]";
@@ -73,7 +73,7 @@ public class GoogleGeminiAdapter implements ProviderAdapter {
 
         try {
             Map<String, Object> body = buildRequestBody(model, request);
-            String jsonBody = MAPPER.writeValueAsString(body);
+            String jsonBody = JSON.toJSONString(body);
 
             String endpoint = buildStreamEndpoint(model.getBaseUrl(), model.getId());
             HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
@@ -253,43 +253,57 @@ public class GoogleGeminiAdapter implements ProviderAdapter {
                     continue;
                 }
 
-                JsonNode root = MAPPER.readTree(payload);
+                JSONObject root = JSON.parseObject(payload);
+                if (root == null) {
+                    continue;
+                }
 
                 // 每个 chunk 都可能携带最新累计的 usageMetadata，直接覆盖取最终值即可
-                JsonNode u = root.path("usageMetadata");
-                if (u.isObject()) {
-                    int prompt = u.path("promptTokenCount").asInt(0);
-                    int output = u.path("candidatesTokenCount").asInt(0);
-                    int cached = u.path("cachedContentTokenCount").asInt(0);
-                    int total = u.path("totalTokenCount").asInt(prompt + output);
+                JSONObject u = root.getJSONObject("usageMetadata");
+                if (u != null) {
+                    int prompt = u.getIntValue("promptTokenCount", 0);
+                    int output = u.getIntValue("candidatesTokenCount", 0);
+                    int cached = u.getIntValue("cachedContentTokenCount", 0);
+                    int total = u.getIntValue("totalTokenCount", prompt + output);
                     usage = new AgentMessage.Usage(prompt, output, cached, 0, total);
                 }
 
-                JsonNode candidates = root.path("candidates");
-                if (candidates.isArray() && candidates.size() > 0) {
-                    JsonNode cand = candidates.get(0);
-                    if (cand.hasNonNull("finishReason")) {
-                        finishReasonRaw = cand.get("finishReason").asText();
+                JSONArray candidates = root.getJSONArray("candidates");
+                if (candidates != null && !candidates.isEmpty()) {
+                    JSONObject cand = candidates.getJSONObject(0);
+                    if (cand == null) {
+                        continue;
                     }
-                    JsonNode parts = cand.path("content").path("parts");
-                    if (parts.isArray()) {
-                        for (JsonNode part : parts) {
-                            if (part.hasNonNull("text")) {
-                                String delta = part.get("text").asText();
-                                if (!delta.isEmpty()) {
-                                    textBuilder.append(delta);
-                                    if (onTextDelta != null) {
-                                        onTextDelta.accept(delta);
-                                    }
+                    if (cand.getString("finishReason") != null) {
+                        finishReasonRaw = cand.getString("finishReason");
+                    }
+                    JSONObject contentObj = cand.getJSONObject("content");
+                    JSONArray parts = contentObj != null ? contentObj.getJSONArray("parts") : null;
+                    if (parts != null) {
+                        for (int i = 0; i < parts.size(); i++) {
+                            JSONObject part = parts.getJSONObject(i);
+                            if (part == null) {
+                                continue;
+                            }
+                            String delta = part.getString("text");
+                            if (delta != null && !delta.isEmpty()) {
+                                textBuilder.append(delta);
+                                if (onTextDelta != null) {
+                                    onTextDelta.accept(delta);
                                 }
                             }
-                            if (part.hasNonNull("functionCall")) {
-                                JsonNode fc = part.get("functionCall");
-                                String name = fc.path("name").asText("");
-                                Map<String, Object> args = fc.has("args")
-                                        ? MAPPER.convertValue(fc.get("args"), new TypeReference<Map<String, Object>>() {})
+                            JSONObject fc = part.getJSONObject("functionCall");
+                            if (fc != null) {
+                                String name = fc.getString("name");
+                                if (name == null) {
+                                    name = "";
+                                }
+                                JSONObject argsObj = fc.getJSONObject("args");
+                                Map<String, Object> args = argsObj != null
+                                        ? argsObj.to(new TypeReference<Map<String, Object>>() {})
                                         : Collections.<String, Object>emptyMap();
-                                String id = fc.hasNonNull("id") ? fc.get("id").asText() : ("gemini_call_" + (++callSeq));
+                                String fcId = fc.getString("id");
+                                String id = fcId != null ? fcId : ("gemini_call_" + (++callSeq));
                                 toolCalls.add(new AgentMessage.ToolCall(id, name, args));
                             }
                         }
