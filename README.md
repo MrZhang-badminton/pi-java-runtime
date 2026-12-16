@@ -1,51 +1,25 @@
 # pi-java-runtime
 
-基于 Pi（`repos/pi`）核心 Agent Runtime 用 **Java 21** 重写的极简可运行版本，零框架黑盒（仅依赖 Jackson + JUnit 5，流式请求直接用 Java 21 原生 `HttpClient`），专为后端工程师单步 Debug 与研究 Agent 运行时内核打造。
+用 Java 21 实现的教学版 Agent Runtime。项目借鉴 Pi 的主循环和会话设计，用 JDK HttpClient 处理流式请求，用 Fastjson2 解析 JSON，用 JUnit 5 验证运行行为。
 
-## Pi TypeScript ↔ Java 文件对照
+## 本地运行
 
-| Pi 原版路径（`repos/pi/`） | 本工程 Java 实现 | 核心机制 |
-| :--- | :--- | :--- |
-| `packages/agent/src/agent-loop.ts` | `core/AgentLoop.java` | 双层主循环（内层 `toolCall + steering` / 外层 `followUp`）、截断保护、死循环熔断、事件发射 |
-| `packages/agent/src/agent.ts` | `core/Agent.java` | 有状态封装、`prompt()` / `steer()` / `followUp()` / `abort()`、订阅机制 |
-| `packages/agent/src/harness/compaction/compaction.ts` | `compaction/ContextCompactor.java` | 混合 Token 估算、避开 `TOOL_RESULT` 安全切点、`Split Turn` 双摘要、代码硬提取文件清单、增量压缩 |
-| `packages/coding-agent/src/core/session-manager.ts` | `session/TreeSessionManager.java` | 追加写树形 JSONL（`id / parentId`）、`CompactionEntry + retainedTail` 上下文重建、`branchFrom()` 分支 |
-| `packages/ai/src/compat.ts` | `llm/OpenAiCompatibleLlmClient.java` | 原生 SSE 流式客户端（兼容 OpenAI / DeepSeek / Qwen / Ollama），支持 `CancelToken` 秒断流 |
-| `packages/coding-agent/src/core/tools/` | `tool/BuiltInTools.java` + `ToolRegistry.java` | `read_file` / `write_file` / `list_dir` / `run_bash`（含进程树强杀与参数报错回灌自纠错） |
-
-## 快速运行
-
-### 1. 运行全部单测（无需 API Key）
+在包含 [pom.xml](pom.xml) 的项目根目录执行。测试和演示都无需模型密钥，首次构建可能需要下载 Maven 依赖。
 
 ```bash
-cd pi-java-runtime
 mvn test
+mvn compile exec:java -Dexec.args="--demo"
 ```
 
-### 2. 离线演示模式（无需 API Key，完整演示工具报错自纠错 + 压缩 + 树形会话）
+演示会先让 `read_file` 缺少参数，再补齐路径读取 `pom.xml`，最后打印压缩后的会话树。它使用预设的模型响应和内存会话。
 
-```bash
-mvn exec:java -Dexec.args="--demo"
-```
+## 文档
 
-### 3. 接真实大模型运行（支持任意 OpenAI 兼容接口）
+| 目标 | 阅读入口 |
+|---|---|
+| 启动演示、配置模型或查询交互命令 | [00、快速开始与学习路线](docs/00、快速开始与学习路线.md) |
+| 跟踪一次请求，理解模型、工具和会话如何协作 | [01、项目架构与源码导读](docs/01、项目架构与源码导读.md) |
+| 在 IDEA 用两个断点看完三轮模型调用 | [02、Agent运行时Debug指南](docs/02、Agent运行时Debug指南.md) |
+| 对照 Pi 的 TypeScript 源码，分清移植逻辑和 Java 版扩展 | [03、Java版与Pi原版能力对照](docs/03、Java版与Pi原版能力对照.md) |
 
-```bash
-PI_API_KEY=sk-xxx \
-PI_BASE_URL=https://api.deepseek.com/v1 \
-PI_MODEL=deepseek-chat \
-mvn exec:java
-```
-
-运行中可用交互命令：
-- `/abort`：随时打断正在流式输出或执行中的 `bash` 命令
-- `/steer <内容>`：Agent 运行中途实时插话纠偏
-- `/followup <内容>`：排队等当前任务收工后自动续跑
-- `/compact`：手动触发上下文压缩
-- `/tree` / `/branch <id>`：查看会话树并从历史任意节点开分支
-
-## IDEA 单步调试推荐断点
-
-1. `AgentLoop.java` 的 `run()`：观察外层 `followUp` 与内层 `toolCall + steering` 双循环。
-2. `ToolRegistry.java` 的 `executeSafely()`：观察参数校验失败如何转成可读 `ERROR` 回灌模型自纠错。
-3. `ContextCompactor.java` 的 `findCutPoint()` 与 `prepareCompaction()`：观察切点如何避开 `TOOL_RESULT` 以及 `isSplitTurn` 如何触发。
+已有 Java 基础的读者可以直接从 [02 的天气查询](docs/02、Agent运行时Debug指南.md#1先用两个断点跑通天气查询)开始。接入真实模型前请先阅读 [00 的工作区说明](docs/00、快速开始与学习路线.md#3按需接入真实模型)，内置工具可以写文件和执行本机命令。
